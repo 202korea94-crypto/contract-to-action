@@ -19,7 +19,8 @@
 
   contract-to-action/
   │
-  ├─ common.py                  P1  검증·채점 기준 (모든 평가의 기준점)
+  ├─ common.py                  P1  검증·채점 기준, 평가셋/개발셋 분리
+  ├─ prompts.py                 P1  LLM 프롬프트 버전 보관 (p1, p2 …)
   │
   ├─ app.py                     P1  ┐
   ├─ multi_clause.py            P1  ├ ① 계약서 검토 앱
@@ -27,7 +28,8 @@
   │
   ├─ batch_evaluate.py          P2  ┐ ② 성능 평가 (CUAD 30건)
   ├─ error_analysis.py          P2  ┤
-  ├─ rescore_results.py         P2  ┘ 저장된 결과를 API 없이 재채점
+  ├─ rescore_results.py         P2  ┤ 저장된 결과를 API 없이 재채점
+  ├─ prompt_experiment.py       P2  ┘ 개발셋에서 프롬프트 버전 비교
   ├─ sample_check.py            P2    ③ 단건 데모 (sample.pdf 추출·검증·채점)
   │
   ├─ retrieval_experiment.py    P3    ④ 검색 실험 (비용 없음)
@@ -79,10 +81,17 @@
                                (공백·따옴표만 통일, 20자 미만은 불인정)
      - exact_match(), token_f1()  [PY] CUAD 정답과의 일치도 계산
      - DEV_CONTRACTS      개발용 계약서 6건 목록 (평가셋에서 제외)
+     - split_expiration_sets()  평가셋 30건 / 개발셋 25건을 겹치지 않게 분리
      - load_cuad(), get_expiration_qa(), find_contract()  데이터 로딩
      - parse_json_object()  LLM 응답이 올바른 JSON인지 확인
    왜 중요한가 : 이 파일의 기준이 바뀌면 모든 평가 수치가 바뀐다.
                  포트폴리오에서 "검증 기준을 어떻게 정했는가"의 근거.
+
+ ■ prompts.py  .............................................. [프롬프트 관리]
+   목적 : 프롬프트를 버전 이름으로 보관해 "어떤 프롬프트로 이 점수가 나왔는지" 추적
+   p1   : 기존 프롬프트 (v2 결과를 만든 버전)
+   p2   : 과다 추출 개선 버전 (포함/제외 문장 유형 명시, 원칙 1문장, 원문 그대로 복사)
+   규칙 : 이전 버전은 지우지 않는다. 결과 파일 이름에 버전을 넣는다.
 
 ────────────────────────────────────────────────────────────────────────────────
  P1 │ ① 계약서 검토 앱 ─ 사용자가 실제로 쓰는 화면
@@ -127,15 +136,18 @@
  P2 │ ② 성능 평가 ─ "얼마나 정확한가"를 숫자로 보여주는 부분
 ────────────────────────────────────────────────────────────────────────────────
 
-   CUAD ─▶ batch_evaluate.py ─▶ batch_results_v3.csv ─▶ error_analysis.py ─▶ error_analysis.csv
+   [개발셋 25건]  prompt_experiment.py ─▶ 더 나은 프롬프트 버전 선택
+                                            │
+   [평가셋 30건]  batch_evaluate.py ◀───────┘ ─▶ batch_results_test_<버전>.csv
+                                                  ─▶ error_analysis.py (사람이 원인 기록)
            (30건 추출·채점)                              (오류 유형 분류)      (사람이 원인 기록)
 
  ■ batch_evaluate.py
    목적 : Expiration Date 조항 추출 성능을 CUAD 전문가 정답과 비교
-   대상 : 정답 있음 15건 + 정답 없음 15건 = 30건
-          (15,000자 이하 계약서 108건 중 선정, 개발용 6건 제외)
+   대상 : 평가셋 = 정답 있음 15건 + 정답 없음 15건 = 30건 (split_expiration_sets)
+   설정 : PROMPT_NAME 으로 프롬프트 버전 선택 (개발셋에서 검증된 버전만)
    역할 : [LLM] 조항 추출 → [PY] Exact Match·Token F1·정답 없음 판정·근거 일치
-          → [PY] 누락·오탐 집계 → [SAVE] batch_results_v3.csv (1건마다 저장, 이어서 실행 가능)
+          → [PY] 누락·오탐 집계 → [SAVE] batch_results_test_<버전>.csv (1건마다 저장, 이어서 실행 가능)
    주의 : "짧은 계약서에서의 성능"으로 해석. 이전 v1·v2 수치와 기준이 달라 직접 비교 불가
 
  ■ rescore_results.py
@@ -147,8 +159,15 @@
      정답 없음 15건  정답 없음 판정 12/15 (0.800), 오탐 3
      근거 원문 일치 13/15 (추출한 건 기준)
 
+ ■ prompt_experiment.py
+   목적 : 프롬프트 버전을 개발셋 25건(정답 있음 15, 없음 10)에서 같은 조건으로 비교
+   핵심 지표 : 과다 추출 = 정답을 통째로 포함하지만 정답보다 20% 넘게 긴 예측
+              (v2 결과에 적용하면 정답 있음 15건 중 7건이 과다 추출)
+   함께 보는 지표 : Exact Match, F1, 누락, 정답 없음 판정, 근거 원문 일치, 출력 토큰
+   [SAVE] prompt_experiment_results.csv (중단 후 이어서 실행 가능)
+
  ■ error_analysis.py
-   실행 : python error_analysis.py [--input 결과파일.csv]
+   실행 : python error_analysis.py --input 결과파일.csv
    목적 : 틀린 사례를 유형별로 나눠 "왜 틀렸는지" 사람이 검토하게 함
    분류 (우선순위 순) :
      1. 원문 불일치 – 변형·생성 의심   ← 가장 위험
@@ -219,18 +238,20 @@
    3) python API_connet_test.py          ← 연결 확인
    4) python prepare_cuad.py             ← 데이터 다운로드·확인
 
-  [성능 평가]                              ※ API 비용 발생
-   5) python batch_evaluate.py           ← 처음엔 MAX_NEW_CALLS = 3 으로
-   6) python error_analysis.py
+  [프롬프트 개선 → 성능 평가]              ※ API 비용 발생
+   5) python prompt_experiment.py        ← 개발셋에서 p1 vs p2 비교
+   6) batch_evaluate.py 의 PROMPT_NAME 을 선택한 버전으로 변경
+   7) python batch_evaluate.py           ← 평가셋 최종 측정 (처음엔 MAX_NEW_CALLS = 3)
+   8) python error_analysis.py --input batch_results_test_<버전>.csv
    (비용 없이 기존 결과 재채점: python rescore_results.py archive/batch_results_v2.csv)
 
   [데모]
-   7) python sample_check.py             ← 단건 확인
-   8) streamlit run app.py               ← 앱
+   9) python sample_check.py             ← 단건 확인
+  10) streamlit run app.py               ← 앱
 
   [선택: 실험]
-   9) python retrieval_experiment.py     (비용 없음)
-  10) python extraction_experiment.py    (비용 발생)
+  11) python retrieval_experiment.py     (비용 없음)
+  12) python extraction_experiment.py    (비용 발생)
 
 
 ================================================================================
@@ -243,17 +264,19 @@
   multi_clause.py            PDF                           multi_clause_result.json
   report_generator.py        multi_clause_result.json      contract_report.html
   sample_check.py            sample.pdf                    sample_check_result.json
-  batch_evaluate.py          data/CUAD_v1.json             batch_results_v3.csv
-  error_analysis.py          batch_results_v3.csv 등       error_analysis_<입력명>.csv
+  batch_evaluate.py          CUAD, prompts.py              batch_results_test_<버전>.csv
+  prompt_experiment.py       CUAD, prompts.py              prompt_experiment_results.csv
+  error_analysis.py          결과 CSV (--input)            error_analysis_<입력명>.csv
   rescore_results.py         저장된 결과 CSV + CUAD         <입력명>_rescored.csv
   retrieval_experiment.py    data/CUAD_v1.json             retrieval_results.csv
   extraction_experiment.py   data/CUAD_v1.json             extraction_results.csv
   prepare_cuad.py            (인터넷)                      data/CUAD_v1.json
 
   * common.py를 import 하는 파일: multi_clause, sample_check, batch_evaluate,
-    rescore_results, retrieval_experiment, extraction_experiment
+    rescore_results, prompt_experiment, retrieval_experiment, extraction_experiment
+  * prompts.py를 import 하는 파일: batch_evaluate, prompt_experiment
   * .env(API 키)를 읽는 파일: multi_clause, sample_check, batch_evaluate,
-    extraction_experiment, API_connet_test
+    prompt_experiment, extraction_experiment, API_connet_test
 
 
 ================================================================================

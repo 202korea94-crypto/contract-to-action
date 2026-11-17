@@ -136,6 +136,61 @@ def get_expiration_qa(contract):
     return None, None
 
 
+# ===== 평가셋 / 개발셋 분리 =====
+# 평가셋(test): 최종 성능을 재는 계약서. 프롬프트를 고칠 때 절대 보지 않는다.
+# 개발셋(dev) : 프롬프트·방법을 고치면서 효과를 확인하는 계약서.
+# 두 집합이 겹치면 "시험 문제를 보고 답을 고친" 셈이 되어 성능이 부풀려진다.
+MAX_CHARS = 15000          # 15,000자 이하 계약서만 사용 (CUAD 510건 중 114건)
+TEST_PER_GROUP = 15        # 평가셋: 정답 있음 15 + 정답 없음 15
+DEV_EXTRA_POSITIVE = 9     # 개발셋: DEV_CONTRACTS 6건(모두 정답 있음) + 정답 있음 9건
+DEV_EXTRA_NEGATIVE = 10    #         + 정답 없음 10건  → 총 25건
+
+
+def split_expiration_sets(dataset):
+    """CUAD 순서대로 계약서를 훑어 평가셋과 개발셋을 겹치지 않게 나눈다.
+    같은 데이터면 항상 같은 결과가 나오므로(무작위 없음) 재현할 수 있다.
+
+    반환: {"test": [...], "dev": [...], "eligible": 조건 충족 건수}
+    각 원소: {"contract", "context", "answers"}
+    """
+    test_pos, test_neg, dev, extra_pos, extra_neg = [], [], [], [], []
+    eligible = 0
+
+    for contract in dataset["data"]:
+        title = contract["title"]
+        context, golds = get_expiration_qa(contract)
+
+        if context is None or len(context) > MAX_CHARS:
+            continue
+
+        eligible += 1
+        sample = {"contract": title, "context": context, "answers": golds}
+
+        # 1순위: 이미 개발에 사용한 계약서는 개발셋으로
+        if title.startswith(DEV_CONTRACTS):
+            dev.append(sample)
+        # 2순위: 평가셋을 먼저 채운다 (기존 batch_evaluate 선정 방식과 동일)
+        elif golds and len(test_pos) < TEST_PER_GROUP:
+            test_pos.append(sample)
+        elif not golds and len(test_neg) < TEST_PER_GROUP:
+            test_neg.append(sample)
+        # 3순위: 남은 계약서로 개발셋 보충
+        elif golds and len(extra_pos) < DEV_EXTRA_POSITIVE:
+            extra_pos.append(sample)
+        elif not golds and len(extra_neg) < DEV_EXTRA_NEGATIVE:
+            extra_neg.append(sample)
+
+    # 평가셋은 정답 있음/없음을 번갈아 배치 (일부만 실행해도 양쪽이 섞이도록)
+    test = []
+    for i in range(TEST_PER_GROUP):
+        if i < len(test_pos):
+            test.append(test_pos[i])
+        if i < len(test_neg):
+            test.append(test_neg[i])
+
+    return {"test": test, "dev": dev + extra_pos + extra_neg, "eligible": eligible}
+
+
 def find_contract(dataset, prefix):
     for contract in dataset["data"]:
         if contract["title"].startswith(prefix):

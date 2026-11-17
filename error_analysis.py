@@ -7,11 +7,12 @@ from collections import Counter
 # 1. 결과 파일 읽기
 folder = Path(__file__).parent
 
-# 기본값은 batch_evaluate.py 의 결과(v3).
-# 재채점 파일 등 다른 결과를 분석하려면 --input 으로 지정한다.
+# 분석할 결과 파일을 --input 으로 지정한다.
+#   python error_analysis.py --input batch_results_test_p1.csv
 #   python error_analysis.py --input batch_results_v2_rescored.csv
 parser = argparse.ArgumentParser()
-parser.add_argument("--input", default=str(folder / "batch_results_v3.csv"))
+parser.add_argument("--input", required=True,
+                    help="batch_evaluate.py 또는 rescore_results.py 가 만든 CSV")
 args = parser.parse_args()
 
 input_path = Path(args.input)

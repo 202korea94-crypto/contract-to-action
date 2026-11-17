@@ -1,14 +1,15 @@
 
 from pathlib import Path
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import OpenAI, AuthenticationError
 import csv
 
 from common import (
-    MODEL, DEV_CONTRACTS,
-    load_cuad, get_expiration_qa, parse_json_object,
+    MODEL, MAX_CHARS, DEV_CONTRACTS,
+    load_cuad, split_expiration_sets, parse_json_object,
     verify_evidence, exact_match, best_f1, normalize_answer,
 )
+from prompts import EXPIRATION_PROMPTS
 
 # ===== 1. 기본 설정 =====
 folder = Path(__file__).parent
@@ -19,65 +20,29 @@ client = OpenAI()
 # 처음에는 3으로 테스트하고, 성공하면 30으로 변경
 MAX_NEW_CALLS = 30
 
-# 정답 있음 15개 + 정답 없음 15개 목표
-TARGET_PER_GROUP = 15
+# [수정] 사용할 프롬프트 버전 (prompts.py 참고).
+# 개발셋(prompt_experiment.py)에서 더 나은 버전을 확인한 뒤에만 바꾼다.
+PROMPT_NAME = "p1"
+INSTRUCTIONS = EXPIRATION_PROMPTS[PROMPT_NAME]
 
-# 주의: 15,000자 이하 계약서는 CUAD 510건 중 114건(약 22%)뿐이다.
-# 따라서 이 평가 결과는 "짧은 계약서에서의 성능"으로 해석해야 한다.
-MAX_CHARS = 15000
+# [수정] 결과 파일 이름에 프롬프트 버전을 넣는다.
+# 버전이 다른 결과가 한 파일에 섞이지 않게 하고, 어떤 프롬프트의 점수인지 바로 알기 위함.
+output_path = folder / f"batch_results_test_{PROMPT_NAME}.csv"
 
-# [수정] 결과 파일 이름을 v3 로 바꿨다.
-# 평가셋(개발용 계약서 제외)과 채점 기준(common.py)이 달라졌기 때문에
-# 기존 batch_results_v2.csv 의 결과를 이어 쓰면 서로 다른 기준이 섞인다.
-output_path = folder / "batch_results_v3.csv"
+# ===== 2. 평가셋 준비 =====
+# [수정] 평가셋 선정을 common.split_expiration_sets 로 옮겼다.
+# 개발셋과 평가셋을 한 곳에서 나눠야 두 집합이 겹치지 않음을 보장할 수 있다.
+# 선정 기준은 이전과 같다: 15,000자 이하, 개발용 계약서 제외, 앞에서부터 15+15건.
+# 주의: 이 결과는 "짧은 계약서에서의 성능"으로 해석해야 한다.
+sets = split_expiration_sets(load_cuad())
+samples = sets["test"]
+eligible = sets["eligible"]
 
-# ===== 2. 데이터 읽기 =====
-dataset = load_cuad()
+positive = [s for s in samples if s["answers"]]
+negative = [s for s in samples if not s["answers"]]
 
-positive = []
-negative = []
-eligible = 0
-
-for contract in dataset["data"]:
-    title = contract["title"]
-
-    # [수정] 개발용 계약서 6건을 모두 제외한다.
-    # 기존에는 v1 의 3건만 제외해서, span/anchor/BM25 실험에 쓴
-    # SIBANNAC·NYLIAC·CHIPMOS 3건이 평가셋에 그대로 들어갔다.
-    if title.startswith(DEV_CONTRACTS):
-        continue
-
-    context, golds = get_expiration_qa(contract)
-
-    if context is None or len(context) > MAX_CHARS:
-        continue
-
-    eligible += 1
-
-    sample = {
-        "contract": title,
-        "context": context,
-        "answers": golds
-    }
-
-    if golds and len(positive) < TARGET_PER_GROUP:
-        positive.append(sample)
-    elif not golds and len(negative) < TARGET_PER_GROUP:
-        negative.append(sample)
-
-    # 목표 수를 채워도 멈추지 않고 끝까지 돌며 조건 충족 건수(eligible)를 센다.
-    # 평가 결과를 "전체 중 어느 범위에서 뽑았는지"와 함께 보고하기 위함.
-
-# 번갈아 배치해 초기 테스트에도 양쪽 포함
-samples = []
-
-for i in range(TARGET_PER_GROUP):
-    if i < len(positive):
-        samples.append(positive[i])
-    if i < len(negative):
-        samples.append(negative[i])
-
-print("제외한 개발용 계약서:", len(DEV_CONTRACTS))
+print("사용 프롬프트:", PROMPT_NAME)
+print("제외한 개발용 계약서:", len(DEV_CONTRACTS), "+ 개발셋 보충분")
 print("선정된 정답 있음:", len(positive))
 print("선정된 정답 없음:", len(negative))
 
@@ -102,39 +67,6 @@ print("기존 완료된 계약서:", len(results))
 
 
 # ===== 4. LLM 분석 =====
-# [수정] 기존 프롬프트는 answer 와 evidence 에 같은 문장을 두 번 받았다.
-# 이 작업에서는 추출한 문장 자체가 근거이므로 answer 하나로 충분하고,
-# 출력 토큰도 줄어든다.
-INSTRUCTIONS = """
-당신은 영문 계약서에서 특정 조항의 원문을
-정확하게 추출하는 AI입니다.
-
-작업: CUAD의 Expiration Date 조항 추출
-
-목표:
-계약 문서 자체의 최초 기간이 만료되거나
-종료되는 시점 또는 조건을 나타내는 문장을 찾으세요.
-
-추출 규칙:
-1. 계약서에 존재하는 문장만 반환하세요.
-2. 종료 대상을 구분하세요.
-   - Agreement
-   - Amendment
-   - 개별 거래 또는 부속 계약
-3. 다른 계약의 종료 조건과 혼동하지 마세요.
-4. 필요한 최소한의 완전한 문장만 추출하세요.
-5. 관련 없는 제목과 주변 문장은 제외하세요.
-6. 날짜가 없어도 종료 조건이 있으면 추출하세요.
-7. 원문을 요약하거나 수정하지 마세요.
-8. 관련 조항이 없으면 빈 문자열을 반환하세요.
-
-반드시 JSON 형식으로 답하세요.
-
-{
-  "answer": "추출한 원문 문장"
-}
-"""
-
 fieldnames = [
     "contract",
     "has_answer",
@@ -246,6 +178,13 @@ for sample in samples:
         print("Token F1:", f1)
         print("입력 토큰:", input_tokens)
         print("출력 토큰:", output_tokens)
+
+    except AuthenticationError:
+        # API 키 문제는 다시 시도해도 계속 실패하므로 즉시 중단한다.
+        raise SystemExit(
+            "\n[중단] API 키 인증 실패 (401). "
+            ".env 의 OPENAI_API_KEY 를 확인하고 API_connet_test.py 로 먼저 점검하세요."
+        )
 
     except Exception as e:
         failed.append(title)
