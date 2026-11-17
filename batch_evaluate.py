@@ -22,7 +22,7 @@ MAX_NEW_CALLS = 30
 
 # [수정] 사용할 프롬프트 버전 (prompts.py 참고).
 # 개발셋(prompt_experiment.py)에서 더 나은 버전을 확인한 뒤에만 바꾼다.
-PROMPT_NAME = "p1"
+PROMPT_NAME = "p2"
 INSTRUCTIONS = EXPIRATION_PROMPTS[PROMPT_NAME]
 
 # [수정] 결과 파일 이름에 프롬프트 버전을 넣는다.
