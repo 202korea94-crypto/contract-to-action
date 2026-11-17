@@ -26,7 +26,8 @@
   ├─ report_generator.py        P1  ┘
   │
   ├─ batch_evaluate.py          P2  ┐ ② 성능 평가 (CUAD 30건)
-  ├─ error_analysis.py          P2  ┘
+  ├─ error_analysis.py          P2  ┤
+  ├─ rescore_results.py         P2  ┘ 저장된 결과를 API 없이 재채점
   ├─ sample_check.py            P2    ③ 단건 데모 (sample.pdf 추출·검증·채점)
   │
   ├─ retrieval_experiment.py    P3    ④ 검색 실험 (비용 없음)
@@ -137,7 +138,17 @@
           → [PY] 누락·오탐 집계 → [SAVE] batch_results_v3.csv (1건마다 저장, 이어서 실행 가능)
    주의 : "짧은 계약서에서의 성능"으로 해석. 이전 v1·v2 수치와 기준이 달라 직접 비교 불가
 
+ ■ rescore_results.py
+   목적 : 저장된 AI 답변을 API 호출 없이 현재 common.py 기준으로 다시 채점
+   실행 : python rescore_results.py archive/batch_results_v2.csv
+          → batch_results_v2_rescored.csv (개발용 계약서 자동 제외)
+   v2 재채점 결과 (27건, 2026-11-17) :
+     정답 있음 12건  Exact Match 7/12 (0.583), 평균 Token F1 0.874, 누락 0
+     정답 없음 15건  정답 없음 판정 12/15 (0.800), 오탐 3
+     근거 원문 일치 13/15 (추출한 건 기준)
+
  ■ error_analysis.py
+   실행 : python error_analysis.py [--input 결과파일.csv]
    목적 : 틀린 사례를 유형별로 나눠 "왜 틀렸는지" 사람이 검토하게 함
    분류 (우선순위 순) :
      1. 원문 불일치 – 변형·생성 의심   ← 가장 위험
@@ -211,6 +222,7 @@
   [성능 평가]                              ※ API 비용 발생
    5) python batch_evaluate.py           ← 처음엔 MAX_NEW_CALLS = 3 으로
    6) python error_analysis.py
+   (비용 없이 기존 결과 재채점: python rescore_results.py archive/batch_results_v2.csv)
 
   [데모]
    7) python sample_check.py             ← 단건 확인
@@ -232,13 +244,14 @@
   report_generator.py        multi_clause_result.json      contract_report.html
   sample_check.py            sample.pdf                    sample_check_result.json
   batch_evaluate.py          data/CUAD_v1.json             batch_results_v3.csv
-  error_analysis.py          batch_results_v3.csv          error_analysis.csv
+  error_analysis.py          batch_results_v3.csv 등       error_analysis_<입력명>.csv
+  rescore_results.py         저장된 결과 CSV + CUAD         <입력명>_rescored.csv
   retrieval_experiment.py    data/CUAD_v1.json             retrieval_results.csv
   extraction_experiment.py   data/CUAD_v1.json             extraction_results.csv
   prepare_cuad.py            (인터넷)                      data/CUAD_v1.json
 
   * common.py를 import 하는 파일: multi_clause, sample_check, batch_evaluate,
-    retrieval_experiment, extraction_experiment
+    rescore_results, retrieval_experiment, extraction_experiment
   * .env(API 키)를 읽는 파일: multi_clause, sample_check, batch_evaluate,
     extraction_experiment, API_connet_test
 
