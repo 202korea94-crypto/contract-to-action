@@ -1,0 +1,23 @@
+# 비밀정보
+.env
+
+# 데이터 (prepare_cuad.py로 다시 받을 수 있음)
+data/
+
+# 실행 결과물 (코드를 실행하면 다시 생성됨)
+*.csv
+sample_check_result.json
+multi_clause_result.json
+contract_report.html
+
+# 앱에서 업로드한 계약서
+uploads/
+
+# 다운로드 중간 파일
+*.part
+
+# 파이썬 자동 생성 파일
+__pycache__/
+*.pyc
+.venv/
+venv/
