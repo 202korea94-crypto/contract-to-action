@@ -11,6 +11,9 @@ multi_clause_result.json
 contract_report.html
 *.db
 
+# AI 추출 결과 (실제 계약서 문장이 담기므로 저장소에 올리지 않음)
+extractions/
+
 # 테스트 실행 시 자동 생성
 .pytest_cache/
 

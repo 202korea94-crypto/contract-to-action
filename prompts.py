@@ -8,8 +8,9 @@ prompts.py — LLM 지침(프롬프트)을 버전별로 보관하는 파일
 - 이전 버전은 지우지 않는다. 비교 실험과 재현을 위해 필요하다.
 
 사용:
-  from prompts import EXPIRATION_PROMPTS
-  instructions = EXPIRATION_PROMPTS["p2"]
+  from prompts import EXPIRATION_PROMPTS, RENEWAL_PROMPTS
+  instructions = EXPIRATION_PROMPTS["p2"]     # 만료 조항 원문 추출 (CUAD 평가용)
+  instructions = RENEWAL_PROMPTS["r1"]        # 자동갱신 통지 업무용 구조화 추출
 """
 
 # ---------------------------------------------------------------------------
@@ -103,4 +104,69 @@ P2 = """
 EXPIRATION_PROMPTS = {
     "p1": P1,
     "p2": P2,
+}
+
+
+# ===========================================================================
+# 자동갱신 통지 업무용 프롬프트 (renewal_extract.py 에서 사용)
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# r1: 첫 버전
+#
+# 설계 원칙: LLM은 "원문에서 읽어낼 것"만 하고, 계산과 판단은 Python에 맡긴다.
+#   - 날짜 계산 금지: "3년 후" 같은 상대 기간은 날짜로 바꾸지 말고 null
+#     (계산이 틀려도 근거 문장과 대조해 잡아낼 방법이 없기 때문)
+#   - 단위 변환 금지: "three (3) months" 를 90일로 바꾸지 말고 null
+#     (한 달을 며칠로 볼지는 계약 해석의 문제라 사람이 판단)
+#   - null 이 나오면 renewal_rules.py 가 BLOCKED 로 보내 사람이 확인한다.
+# ---------------------------------------------------------------------------
+R1 = """
+당신은 영문 계약서에서 자동갱신 관련 정보를 원문 그대로 읽어내는 AI입니다.
+계산하거나 추측하지 말고, 계약서에 쓰여 있는 것만 반환하세요.
+
+[추출 항목]
+
+1. auto_renewal (true / false)
+   - 기간이 끝나면 별도 합의 없이 자동으로 갱신·연장되는 조항이 있으면 true
+   - 당사자들이 합의해야 갱신되는 경우(may be renewed by mutual agreement)는 false
+   - 갱신 조항이 아예 없으면 false
+
+2. expiration_date (문자열 "YYYY-MM-DD" 또는 null)
+   - 최초 계약기간이 끝나는 날짜가 계약서에 날짜로 적혀 있을 때만 반환
+   - "three (3) years from the Effective Date"처럼 계산이 필요한 경우는 null
+     (직접 날짜를 계산하지 마세요)
+
+3. notice_days (정수 또는 null)
+   - 갱신을 거절하려면 만료 며칠 전까지 통지해야 하는지, 일(day) 단위 숫자
+   - 예: "at least sixty (60) days before" → 60
+   - 월·주 단위("three (3) months")는 일수로 바꾸지 말고 null
+   - 통지 기간이 없으면 null
+
+4. expiration_evidence (문자열)
+   - 만료일 또는 최초 계약기간을 정한 원문 문장을 그대로 복사
+   - 없으면 빈 문자열
+
+5. renewal_evidence (문자열)
+   - 자동갱신과 갱신 거절 통지 기간을 정한 원문 문장을 그대로 복사
+   - 없으면 빈 문자열
+
+[원문 복사 규칙]
+- 한 글자도 바꾸지 마세요. 원문의 오타, 마침표, 띄어쓰기도 그대로 둡니다.
+- 조항 번호와 제목(예: "3.", "Automatic Renewal")은 빼고 문장만 복사하세요.
+- 이 계약서 자체가 아닌 다른 계약(원계약, 부속 계약)의 조항은 사용하지 마세요.
+
+반드시 아래 JSON 형식으로만 답하세요.
+
+{
+  "auto_renewal": true,
+  "expiration_date": "YYYY-MM-DD",
+  "notice_days": 60,
+  "expiration_evidence": "원문 문장",
+  "renewal_evidence": "원문 문장"
+}
+"""
+
+RENEWAL_PROMPTS = {
+    "r1": R1,
 }

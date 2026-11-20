@@ -26,11 +26,13 @@
   ├─ multi_clause.py            P1  ├ ① 계약서 검토 앱
   ├─ report_generator.py        P1  ┘
   │
-  ├─ renewal_rules.py           P1  ┐
-  ├─ task_store.py              P1  ├ ⑦ 자동갱신 통지 업무 (검증 → 승인 → 업무 생성)
+  ├─ renewal_extract.py         P1  ┐ [LLM] 자동갱신 정보 추출
+  ├─ renewal_rules.py           P1  ├ ⑦ 자동갱신 통지 업무 (추출 → 검증 → 승인 → 업무 생성)
+  ├─ task_store.py              P1  ┤
   ├─ renewal_workflow.py        P1  ┤
-  ├─ test_renewal.py            P1  ┘ 자동 테스트 25개 (pytest)
+  ├─ test_renewal.py            P1  ┘ 자동 테스트 39개 (pytest, API 비용 없음)
   ├─ fixtures/                        시나리오 입력 (정상 / AI 오류)
+  ├─ extractions/                     AI 추출 결과 기록 (자동 생성, Git 제외)
   │
   ├─ batch_evaluate.py          P2  ┐ ② 성능 평가 (CUAD 30건)
   ├─ error_analysis.py          P2  ┤
@@ -142,15 +144,26 @@
  P1 │ ⑦ 자동갱신 통지 업무 ─ AI 결과가 사람 승인을 거쳐 업무로 바뀌는 흐름
 ────────────────────────────────────────────────────────────────────────────────
 
-   추출 결과(JSON) ─▶ renewal_rules.py ─▶ READY / BLOCKED / NOT_APPLICABLE
-   + 계약서 PDF        [PY] 검증·기한 계산          │
+   계약서 PDF ─▶ renewal_extract.py ─▶ 추출 결과(JSON, _meta 포함)
+                 [LLM] 값·근거 추출          │  (또는 fixtures/ 의 준비된 JSON)
+                                             ▼
+                       renewal_rules.py ─▶ READY / BLOCKED / NOT_APPLICABLE
+                       [PY] 검증·기한 계산          │
                                                     ▼
                        renewal_workflow.py ─▶ 담당자 승인/반려 [사람]
                                                     │ (BLOCKED는 승인 불가)
                                                     ▼
                        task_store.py (SQLite) ─▶ reviews / decisions / tasks / events
 
+ ■ renewal_extract.py  ................................... [AI 추출]
+   - 프롬프트 r1 (prompts.py): 자동갱신 여부, 만료일, 통지일수, 근거 문장 2개
+   - 설계: LLM은 원문에서 읽기만 한다. 날짜 계산·단위 변환(월→일)은 하지 않고 null
+           → null 은 renewal_rules 가 BLOCKED 로 보내 사람이 확인
+   - _meta: 모델, 프롬프트 버전, 시각, 문서 지문, 토큰 → 업무가 어떤 AI 결과에서 나왔는지 추적
+   - 단독 실행: python renewal_extract.py  (extractions/ 에 저장)
+
  ■ renewal_rules.py  ..................................... [검증 규칙, LLM 없음]
+   - 자동갱신 여부가 true/false 가 아니면(null 등) BLOCKED — "해당 없음"으로 넘기면 업무 누락
    - 형식 확인: 만료일 YYYY-MM-DD, 통지일수 1~365 정수
    - 근거 확인: 두 근거 문장이 원문에 그대로 있는가 (verify_evidence)
    - 교차 확인: 만료일·통지일수가 근거 문장에 실제로 적혀 있는가
@@ -164,14 +177,16 @@
    감사 추적 : 등록·승인·반려·차단·생성·중복 건너뜀을 events 테이블에 기록
 
  ■ renewal_workflow.py  .................................. [실행 화면, CLI]
-   실행 : python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json
+   실행 : python renewal_workflow.py                    ← AI 추출 (비용 발생)
+          python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json   ← 비용 없음
    시연 : --decision approve --reviewer 이름  (입력 창 없이 결정)
-   현재 : 추출 결과를 JSON 파일로 입력 (다음 단계에서 LLM 추출로 교체)
+   안전 : AI 추출이 실패하면 검토 건을 만들지 않고 중단
 
  ■ test_renewal.py  ...................................... [자동 테스트]
    실행 : python -m pytest test_renewal.py -v   (API 비용 없음, 1초 이내)
-   확인 : 기한 계산, 위조 근거 차단, 값-근거 불일치 차단, 형식 오류,
-          반려 시 업무 없음, BLOCKED 승인 차단, 중복 결정 차단, 중복 업무 방지
+   확인 : 기한 계산, 위조 근거 차단, 값-근거 불일치 차단, 형식 오류, 판단 불가 값 차단,
+          반려 시 업무 없음, BLOCKED 승인 차단, 중복 결정 차단, 중복 업무 방지,
+          DB 직접 우회 차단, AI 추출(가짜 AI) → 검증 → 승인 연결
 
 ────────────────────────────────────────────────────────────────────────────────
  P2 │ ② 성능 평가 ─ "얼마나 정확한가"를 숫자로 보여주는 부분
@@ -288,7 +303,8 @@
 
   [데모]
    8-1) python -m pytest test_renewal.py -v                       ← 규칙 테스트
-   8-2) python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json
+   8-2) python renewal_workflow.py                                  ← AI 추출부터 (비용 발생)
+        python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json
    8-3) python renewal_workflow.py --extraction fixtures/sample_renewal_tampered.json
    9) python sample_check.py             ← 단건 확인
   10) streamlit run app.py               ← 앱
@@ -315,11 +331,12 @@
   retrieval_experiment.py    data/CUAD_v1.json             retrieval_results.csv
   extraction_experiment.py   data/CUAD_v1.json             extraction_results.csv
   prepare_cuad.py            (인터넷)                      data/CUAD_v1.json
-  renewal_workflow.py        PDF, fixtures/*.json          contract_tasks.db
+  renewal_extract.py         PDF, prompts.py               extractions/*.json
+  renewal_workflow.py        PDF, (fixtures/*.json)        contract_tasks.db, extractions/*.json
 
   * common.py를 import 하는 파일: multi_clause, sample_check, batch_evaluate,
     rescore_results, prompt_experiment, retrieval_experiment, extraction_experiment
-  * prompts.py를 import 하는 파일: batch_evaluate, prompt_experiment
+  * prompts.py를 import 하는 파일: batch_evaluate, prompt_experiment, renewal_extract
   * .env(API 키)를 읽는 파일: multi_clause, sample_check, batch_evaluate,
     prompt_experiment, extraction_experiment, API_connet_test
 
@@ -333,11 +350,11 @@
   → 회계·업무 영향 분류 → 담당자 승인 → 후속 업무 생성 → 이력 관리
 
   [구현됨]   계약서 입력 / 조항 탐색(실험) / LLM 추출 / 원문 근거 검증 / 성능 평가
-             조건 검증(통지기한 계산) / 승인·반려 / 업무 생성 / 이력 관리 (자동갱신 1종)
-  [미구현]   자동갱신 값의 LLM 추출 연결 / 조건 변경 시 재검토 / 영향 분류 / 앱 화면 연결
+             자동갱신 AI 추출 / 조건 검증(통지기한 계산) / 승인·반려 / 업무 생성 / 이력 관리
+  [미구현]   자동갱신 추출 성능 측정 / 조건 변경 시 재검토 / 영향 분류 / 앱 화면 연결
 
   다음 구현 후보 (순서대로):
-    1) LLM으로 자동갱신 값(만료일·통지일수·근거) 추출 → fixtures 대신 연결
+    1) 자동갱신 추출 성능 측정 (CUAD "Renewal Term", "Notice Period To Terminate Renewal")
     2) 조건 변경 시나리오: 같은 계약의 만료일이 바뀌면 기존 업무 재검토
     3) app.py(Streamlit)에 승인 화면 연결
 

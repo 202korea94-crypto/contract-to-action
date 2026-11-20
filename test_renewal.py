@@ -75,6 +75,13 @@ def test_no_auto_renewal_is_not_applicable():
     assert result["notice_deadline"] is None
 
 
+@pytest.mark.parametrize("unclear", [None, "true", "yes", 1])
+def test_unclear_auto_renewal_is_blocked_not_skipped(unclear):
+    # 판단 불가 값을 '자동갱신 없음'으로 넘기면 통지 업무가 누락된다 → BLOCKED 여야 함
+    result = validate_renewal(ok_extraction(auto_renewal=unclear), SOURCE, today=TODAY)
+    assert result["status"] == "BLOCKED"
+
+
 def test_fabricated_evidence_is_blocked():
     fake = REN_EV.replace("sixty (60)", "ninety (90)")
     result = validate_renewal(ok_extraction(renewal_evidence=fake, notice_days=90), SOURCE, today=TODAY)
@@ -215,3 +222,77 @@ def test_db_blocks_duplicate_task(conn):
         conn.execute(
             "INSERT INTO tasks (review_id, document_sha256, task_type, title, due_date, created_at) "
             "VALUES (?, 'sha-sample', 'RENEWAL_NOTICE', '중복', '2028-11-01', '2026-11-20')", (rid,))
+
+
+# ===== 4. AI 추출 (renewal_extract) — 가짜 AI로 API 비용 없이 확인 =====
+import json
+from renewal_extract import extract_renewal
+
+
+class FakeClient:
+    """OpenAI client 와 같은 모양의 가짜. 정해 둔 답을 그대로 돌려준다."""
+    def __init__(self, answer):
+        self.answer = answer
+        self.responses = self
+
+    def create(self, **kwargs):
+        self.last_request = kwargs        # 어떤 지침으로 호출했는지 확인용
+
+        class Usage:
+            input_tokens, output_tokens = 1000, 80
+
+        class Response:
+            output_text = self.answer if isinstance(self.answer, str) else json.dumps(self.answer)
+            usage = Usage()
+
+        return Response()
+
+
+def test_extract_returns_fields_and_meta():
+    fake = FakeClient(ok_extraction())
+    result = extract_renewal(SOURCE, "r1", client=fake)
+
+    assert result["notice_days"] == 60
+    assert result["_meta"]["prompt"] == "r1"
+    assert result["_meta"]["missing_fields"] == []
+    assert "자동갱신" in fake.last_request["instructions"]      # r1 지침으로 호출했는지
+
+
+def test_extract_then_validate_then_approve(conn):
+    # 추출 → 검증 → 승인 → 업무 생성까지 한 번에 (AI만 가짜)
+    extraction = extract_renewal(SOURCE, "r1", client=FakeClient(ok_extraction()))
+    result = validate_renewal(extraction, SOURCE, today=TODAY)
+    rid = task_store.create_review(conn, "sample.pdf", "sha-ai", extraction, result)
+    out = task_store.decide(conn, rid, "APPROVED", "홍길동")
+
+    assert result["status"] == "READY"
+    assert out["task_created"] is True
+    saved = json.loads(task_store.get_review(conn, rid)["extraction_json"])
+    assert saved["_meta"]["prompt"] == "r1"                     # 어떤 프롬프트 결과인지 DB에 남음
+
+
+def test_missing_field_from_ai_leads_to_block():
+    answer = ok_extraction()
+    del answer["auto_renewal"]
+    extraction = extract_renewal(SOURCE, "r1", client=FakeClient(answer))
+
+    assert extraction["auto_renewal"] is None
+    assert "auto_renewal" in extraction["_meta"]["missing_fields"]
+    assert validate_renewal(extraction, SOURCE, today=TODAY)["status"] == "BLOCKED"
+
+
+def test_ai_computed_date_not_in_text_is_blocked():
+    # AI가 계산으로 날짜를 만들어 냈는데 근거 문장에 그 날짜가 없는 경우
+    answer = ok_extraction(expiration_date="2029-01-01")
+    extraction = extract_renewal(SOURCE, "r1", client=FakeClient(answer))
+    assert validate_renewal(extraction, SOURCE, today=TODAY)["status"] == "BLOCKED"
+
+
+def test_non_json_answer_raises():
+    with pytest.raises(ValueError):
+        extract_renewal(SOURCE, "r1", client=FakeClient("죄송합니다, 찾을 수 없습니다."))
+
+
+def test_unknown_prompt_raises():
+    with pytest.raises(ValueError):
+        extract_renewal(SOURCE, "r999", client=FakeClient(ok_extraction()))

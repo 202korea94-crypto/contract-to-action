@@ -1,14 +1,16 @@
 """
-renewal_workflow.py — 자동갱신 통지 업무 생성 흐름 (1단계: AI 추출 결과를 파일로 입력)
+renewal_workflow.py — 자동갱신 통지 업무 생성 흐름
 
 흐름
-  [입력]  계약서 PDF + 추출 결과 JSON (2단계에서 LLM 추출로 교체 예정)
+  [LLM]   계약서 PDF → 자동갱신 정보 추출 (renewal_extract.py)
+          또는 --extraction 으로 준비된 JSON 사용 (시연·테스트용, API 비용 없음)
   [PY]    renewal_rules.validate_renewal → READY / BLOCKED / NOT_APPLICABLE
   [DB]    검토 건 저장 (reviews)
   [사람]  담당자 승인 또는 반려 — BLOCKED 는 승인 불가
   [DB]    승인 시에만 통지 업무 생성 (tasks), 중복 생성 방지, 모든 단계 이력 기록 (events)
 
 실행 예
+  python renewal_workflow.py                                          ← AI 추출 (비용 발생)
   python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json
   python renewal_workflow.py --extraction fixtures/sample_renewal_tampered.json
   python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json --decision approve --reviewer 홍길동
@@ -17,31 +19,20 @@ renewal_workflow.py — 자동갱신 통지 업무 생성 흐름 (1단계: AI �
 from datetime import date
 from pathlib import Path
 import argparse
-import hashlib
 import json
 
-import pymupdf
-
+from renewal_extract import read_pdf, extract_renewal, save_extraction, DEFAULT_PROMPT
 from renewal_rules import validate_renewal
 import task_store
 
 folder = Path(__file__).parent
 
 
-def read_pdf(path):
-    """PDF 텍스트와 파일 지문(SHA-256)을 함께 돌려준다.
-    지문은 '같은 문서인지'를 파일 이름이 아닌 내용으로 판단하기 위해 쓴다
-    (이름만 바꾼 같은 계약서로 업무가 중복 생성되는 것을 막음)."""
-    data = path.read_bytes()
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
-        text = "\n".join(page.get_text() for page in doc)
-    if not text.strip():
-        raise ValueError("PDF에서 텍스트를 읽지 못했습니다.")
-    return text, hashlib.sha256(data).hexdigest()
-
-
 def show_review(extraction, result):
+    meta = extraction.get("_meta", {})
+    source = f"AI 추출 ({meta.get('model')}, 프롬프트 {meta.get('prompt')})" if meta else "준비된 JSON"
     print("\n========== 자동갱신 통지 검토 ==========")
+    print(f"추출 출처     : {source}")
     print(f"자동갱신       : {extraction.get('auto_renewal')}")
     print(f"만료일 (AI)    : {extraction.get('expiration_date')}")
     print(f"통지일수 (AI)  : {extraction.get('notice_days')}")
@@ -81,7 +72,8 @@ def show_tasks(conn, label):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pdf", default=str(folder / "sample.pdf"))
-    parser.add_argument("--extraction", required=True, help="추출 결과 JSON 경로")
+    parser.add_argument("--extraction", help="준비된 추출 결과 JSON (없으면 AI로 추출)")
+    parser.add_argument("--prompt", default=DEFAULT_PROMPT, help="AI 추출 프롬프트 버전")
     parser.add_argument("--db", default=str(task_store.DEFAULT_DB))
     parser.add_argument("--decision", choices=["approve", "reject"],
                         help="입력 창 없이 결정할 때 (시연·테스트용)")
@@ -93,8 +85,20 @@ def main():
     pdf_path = Path(args.pdf)
     text, sha = read_pdf(pdf_path)
 
-    with open(args.extraction, encoding="utf-8") as f:
-        extraction = json.load(f)
+    if args.extraction:
+        with open(args.extraction, encoding="utf-8") as f:
+            extraction = json.load(f)
+    else:
+        print("AI로 자동갱신 정보를 추출하는 중...")
+        try:
+            extraction = extract_renewal(text, args.prompt)
+        except Exception as e:
+            # 추출에 실패하면 검토 건을 만들지 않고 끝낸다 (불완전한 결과로 승인 단계에 가지 않게)
+            print(f"\n[중단] AI 추출 실패: {type(e).__name__}: {e}")
+            print("API 키 문제라면 python API_connet_test.py 로 먼저 확인하세요.")
+            return
+        saved = save_extraction(extraction, pdf_path.name, sha)
+        print(f"추출 결과 저장: {saved}")
 
     today = date.fromisoformat(args.today) if args.today else date.today()
     result = validate_renewal(extraction, text, today=today)

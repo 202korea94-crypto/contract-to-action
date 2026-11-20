@@ -106,8 +106,23 @@ def validate_renewal(extraction, source_text, today=None):
     today = today or date.today()
     errors, warnings = [], []
 
-    # (1) 자동갱신 조항이 없으면 통지 업무 자체가 필요 없다
-    if extraction.get("auto_renewal") is not True:
+    auto_renewal = extraction.get("auto_renewal")
+
+    # (1-a) 자동갱신 여부를 판단할 수 없는 값(null, "true" 같은 문자열 등)은
+    #       "자동갱신 없음"으로 넘기지 않고 사람 확인으로 보낸다.
+    #       조용히 '해당 없음' 처리하면 통지 업무가 누락되기 때문 (Fail-Safe).
+    if not isinstance(auto_renewal, bool):
+        return {
+            "status": "BLOCKED",
+            "expiration_date": extraction.get("expiration_date"),
+            "notice_days": None,
+            "notice_deadline": None,
+            "errors": [f"자동갱신 여부를 판단할 수 없습니다 (값: {auto_renewal!r}). 원문을 확인하세요."],
+            "warnings": [],
+        }
+
+    # (1-b) 자동갱신 조항이 없으면 통지 업무 자체가 필요 없다
+    if auto_renewal is False:
         return {
             "status": "NOT_APPLICABLE",
             "expiration_date": extraction.get("expiration_date"),
