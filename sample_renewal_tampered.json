@@ -1,0 +1,8 @@
+{
+  "_note": "예외 시나리오: AI가 통지일수와 근거 문장을 잘못 만들어낸 경우 (원문은 60일, AI는 90일)",
+  "auto_renewal": true,
+  "expiration_date": "2028-12-31",
+  "notice_days": 90,
+  "expiration_evidence": "The initial term of this Agreement shall commence on January 1, 2027 and continue until December 31, 2028, unless terminated earlier in accordance with Section 4. The initial expiration date is December 31, 2028.",
+  "renewal_evidence": "Upon expiration of the initial term, this Agreement shall automatically renew for successive one-year periods unless either party gives written notice of non-renewal at least ninety (90) days before the end of the then-current term."
+}
