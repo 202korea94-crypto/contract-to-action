@@ -1,0 +1,199 @@
+"""
+renewal_evaluate.py — 자동갱신 추출 + 검증 규칙의 성능 측정 (CUAD 정답 사용)
+
+무엇을 재나?
+  AI 정확도만 재지 않는다. 이 시스템에서 중요한 질문은 두 가지다.
+    ① AI가 틀렸을 때 검증 규칙이 그것을 잡아내는가?   → "검증 통과 오류"
+    ② 자동갱신이 있는데 시스템이 '해당 없음'으로 넘겨 업무가 누락되는가? → "업무 누락"
+
+CUAD 정답과의 대응 (가정: 정확히 같은 개념은 아님)
+  자동갱신 여부 ← "Renewal Term" 또는 "Notice Period To Terminate Renewal" 정답이 있으면 true
+                  주의: CUAD Renewal Term 에는 일방 연장권(통지로 연장)도 포함된다.
+                        이 경우 AI가 false 라고 해도 틀렸다고 단정할 수 없어 사람 검토가 필요하다.
+  통지일수      ← "Notice Period To Terminate Renewal" 정답 문장의 "N days" 숫자
+                  (월 단위·영업일·숫자 여러 개는 일수 정답에서 제외)
+
+실행 (API 비용 발생, 계약서가 길어 건당 입력 토큰이 많음):
+  python renewal_evaluate.py --set dev                 ← 먼저 개발셋 25건
+  python renewal_evaluate.py --set test                ← 프롬프트 확정 후 평가셋 50건 (1회만)
+  python renewal_evaluate.py --set dev --max-calls 3   ← 처음엔 3건만 시험
+  중간에 멈춰도 다시 실행하면 이어서 진행한다.
+"""
+
+from datetime import date
+from pathlib import Path
+import argparse
+import csv
+import json
+
+from openai import AuthenticationError
+
+from common import load_cuad, split_renewal_sets, best_f1
+from prompts import RENEWAL_PROMPTS
+from renewal_extract import extract_renewal
+from renewal_rules import validate_renewal, parse_notice_days
+
+folder = Path(__file__).parent
+
+# 검증 결과를 날짜와 무관하게 재현하기 위해 기준일을 고정한다 (기한 경과 경고만 바뀜, 판정에는 영향 없음)
+EVAL_TODAY = date(2026, 11, 20)
+
+FIELDNAMES = [
+    "contract", "stratum", "gold_renewal", "gold_notice_days",
+    "pred_renewal", "pred_notice_days", "pred_expiration_date",
+    "status", "errors",
+    "renewal_correct", "notice_correct", "evidence_f1",
+    "false_accept", "missed_task",
+    "input_tokens", "output_tokens",
+]
+
+
+def score(sample, extraction, result):
+    """한 계약서의 채점. 빈 문자열("")은 '해당 없음(채점 대상 아님)'."""
+    gold = sample["gold"]
+    pred_renewal = extraction.get("auto_renewal")
+    pred_days = extraction.get("notice_days")
+    status = result["status"]
+
+    # 자동갱신 판정: AI가 true/false 를 명확히 냈을 때만 맞고 틀림을 따진다
+    renewal_correct = (pred_renewal == gold["has_renewal"]) if isinstance(pred_renewal, bool) else False
+
+    # 통지일수: 정답이 "N days"로 명확한 계약만 채점
+    # (검증 결과가 아니라 AI가 낸 값 자체를 채점한다. '해당 없음' 처리된 건도 AI 정확도는 따로 봐야 하므로)
+    notice_correct = ""
+    if gold["notice_days"] is not None:
+        notice_correct = parse_notice_days(pred_days) == gold["notice_days"]
+
+    # 근거 문장이 CUAD 정답 문장과 얼마나 겹치는가 (자동갱신이 있는 계약만)
+    evidence_f1 = ""
+    spans = gold["notice_spans"] + gold["renewal_spans"]
+    if gold["has_renewal"] and extraction.get("renewal_evidence"):
+        evidence_f1 = round(best_f1(extraction["renewal_evidence"], spans), 3)
+
+    # ① 검증 통과 오류: 승인 대기로 넘어갔는데(READY) 실제로는 틀린 경우
+    false_accept = False
+    if status == "READY":
+        if not gold["has_renewal"]:
+            false_accept = True                       # 자동갱신이 없는데 업무가 만들어질 뻔
+        elif gold["notice_days"] is not None and result["notice_days"] != gold["notice_days"]:
+            false_accept = True                       # 통지일수가 틀린 채 기한이 계산됨
+
+    # ② 업무 누락: 자동갱신이 있는데 '해당 없음'으로 처리되어 사람도 안 보게 되는 경우
+    missed_task = gold["has_renewal"] and status == "NOT_APPLICABLE"
+
+    return {
+        "pred_renewal": pred_renewal,
+        "pred_notice_days": pred_days,
+        "pred_expiration_date": extraction.get("expiration_date"),
+        "status": status,
+        "errors": " / ".join(result["errors"]),
+        "renewal_correct": renewal_correct,
+        "notice_correct": notice_correct,
+        "evidence_f1": evidence_f1,
+        "false_accept": false_accept,
+        "missed_task": missed_task,
+    }
+
+
+def is_true(v):
+    return str(v).strip().lower() == "true"
+
+
+def summarize(rows, set_name, prompt):
+    n = len(rows)
+    print(f"\n===== 자동갱신 평가 ({set_name}, 프롬프트 {prompt}) =====")
+    print(f"완료 {n}건 (50,000자 이하 계약서)\n")
+
+    has = [r for r in rows if is_true(r["gold_renewal"])]
+    no = [r for r in rows if not is_true(r["gold_renewal"])]
+    day_rows = [r for r in rows if r["notice_correct"] != ""]
+
+    def ratio(a, b):
+        return f"{a}/{b}" if b else "-"
+
+    print("[AI 추출 정확도]")
+    print("  자동갱신 판정 정확도   :", ratio(sum(is_true(r["renewal_correct"]) for r in rows), n))
+    print("    - 있는데 없다고 함   :", ratio(sum(r["pred_renewal"] in ("False", False) for r in has), len(has)))
+    print("    - 없는데 있다고 함   :", ratio(sum(r["pred_renewal"] in ("True", True) for r in no), len(no)))
+    print("  통지일수 정확도        :", ratio(sum(is_true(r["notice_correct"]) for r in day_rows), len(day_rows)),
+          "(정답이 'N days'로 명확한 계약)")
+    f1s = [float(r["evidence_f1"]) for r in rows if r["evidence_f1"] != ""]
+    print("  근거 문장 평균 F1      :", f"{sum(f1s) / len(f1s):.3f}" if f1s else "-", "(CUAD 정답 문장 대비)")
+
+    print("\n[검증 규칙의 판정]")
+    for status in ("READY", "BLOCKED", "NOT_APPLICABLE"):
+        print(f"  {status:<15}:", sum(r["status"] == status for r in rows))
+
+    print("\n[안전성] ← 이 시스템에서 가장 중요한 지표")
+    print("  검증 통과 오류 (READY인데 틀림)  :", sum(is_true(r["false_accept"]) for r in rows))
+    print("  업무 누락 (있는데 '해당 없음')   :", sum(is_true(r["missed_task"]) for r in rows))
+
+    tin = sum(int(r["input_tokens"] or 0) for r in rows)
+    tout = sum(int(r["output_tokens"] or 0) for r in rows)
+    print(f"\n토큰: 입력 {tin:,} / 출력 {tout:,}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--set", choices=["dev", "test"], required=True)
+    parser.add_argument("--prompt", default="r1", choices=list(RENEWAL_PROMPTS))
+    parser.add_argument("--max-calls", type=int, default=None, help="이번 실행에서 새로 호출할 최대 건수")
+    args = parser.parse_args()
+
+    samples = split_renewal_sets(load_cuad())[args.set]
+    output = folder / f"renewal_eval_{args.set}_{args.prompt}.csv"
+
+    # 이어서 실행
+    done = {}
+    if output.exists():
+        with open(output, encoding="utf-8-sig", newline="") as f:
+            done = {r["contract"]: r for r in csv.DictReader(f)}
+    print(f"{args.set} {len(samples)}건 중 완료 {len(done)}건")
+
+    def save():
+        with open(output, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=FIELDNAMES)
+            w.writeheader()
+            w.writerows(done[s["contract"]] for s in samples if s["contract"] in done)
+
+    calls = 0
+    for sample in samples:
+        if sample["contract"] in done:
+            continue
+        if args.max_calls is not None and calls >= args.max_calls:
+            break
+        calls += 1
+        print("분석 중:", sample["contract"][:70])
+
+        try:
+            extraction = extract_renewal(sample["context"], args.prompt)
+        except AuthenticationError:
+            print("\n[중단] API 키 인증 실패. python API_connet_test.py 로 먼저 확인하세요.")
+            return
+        except Exception as e:
+            print("  오류:", type(e).__name__, e, "→ 다음 실행 때 재시도")
+            continue
+
+        result = validate_renewal(extraction, sample["context"], today=EVAL_TODAY)
+        gold = sample["gold"]
+        meta = extraction.get("_meta", {})
+
+        done[sample["contract"]] = {
+            "contract": sample["contract"],
+            "stratum": gold["stratum"],
+            "gold_renewal": gold["has_renewal"],
+            "gold_notice_days": gold["notice_days"] if gold["notice_days"] is not None else "",
+            **score(sample, extraction, result),
+            "input_tokens": meta.get("input_tokens") or 0,
+            "output_tokens": meta.get("output_tokens") or 0,
+        }
+        save()
+
+    rows = [done[s["contract"]] for s in samples if s["contract"] in done]
+    if rows:
+        summarize(rows, args.set, args.prompt)
+    print("\n결과 저장:", output)
+
+
+if __name__ == "__main__":
+    main()

@@ -30,7 +30,8 @@
   ├─ renewal_rules.py           P1  ├ ⑦ 자동갱신 통지 업무 (추출 → 검증 → 승인 → 업무 생성)
   ├─ task_store.py              P1  ┤
   ├─ renewal_workflow.py        P1  ┤
-  ├─ test_renewal.py            P1  ┘ 자동 테스트 39개 (pytest, API 비용 없음)
+  ├─ renewal_evaluate.py        P2  ┤ 자동갱신 추출·검증 성능 측정 (CUAD)
+  ├─ test_renewal.py            P1  ┘ 자동 테스트 48개 (pytest, API 비용 없음)
   ├─ fixtures/                        시나리오 입력 (정상 / AI 오류)
   ├─ extractions/                     AI 추출 결과 기록 (자동 생성, Git 제외)
   │
@@ -182,11 +183,24 @@
    시연 : --decision approve --reviewer 이름  (입력 창 없이 결정)
    안전 : AI 추출이 실패하면 검토 건을 만들지 않고 중단
 
+ ■ renewal_evaluate.py  ................................... [성능 측정]
+   대상 : 50,000자 이하 계약서 337건에서 층별 선정 (common.split_renewal_sets)
+          평가셋 50건 (통지일수 명확 20 / 기타 자동갱신 10 / 자동갱신 없음 20)
+          개발셋 25건 (10 / 5 / 10), 두 집합은 겹치지 않음
+   정답 : 자동갱신 여부 ← CUAD "Renewal Term" 또는 "Notice Period To Terminate Renewal" 존재
+          통지일수     ← "Notice Period ..." 정답 문장의 "N days" (월·영업일·복수 숫자는 제외)
+   지표 : AI 정확도 (자동갱신 판정, 통지일수, 근거 F1)
+          검증 판정 분포 (READY / BLOCKED / NOT_APPLICABLE)
+          안전성 ① 검증 통과 오류: READY인데 실제로 틀림
+                 ② 업무 누락: 자동갱신이 있는데 '해당 없음' 처리
+   실행 : python renewal_evaluate.py --set dev [--max-calls 3]  → renewal_eval_dev_r1.csv
+
  ■ test_renewal.py  ...................................... [자동 테스트]
    실행 : python -m pytest test_renewal.py -v   (API 비용 없음, 1초 이내)
    확인 : 기한 계산, 위조 근거 차단, 값-근거 불일치 차단, 형식 오류, 판단 불가 값 차단,
           반려 시 업무 없음, BLOCKED 승인 차단, 중복 결정 차단, 중복 업무 방지,
-          DB 직접 우회 차단, AI 추출(가짜 AI) → 검증 → 승인 연결
+          DB 직접 우회 차단, AI 추출(가짜 AI) → 검증 → 승인 연결,
+          CUAD 통지일수 정답 해석, 평가 채점 규칙 (검증 통과 오류·업무 누락)
 
 ────────────────────────────────────────────────────────────────────────────────
  P2 │ ② 성능 평가 ─ "얼마나 정확한가"를 숫자로 보여주는 부분
@@ -332,10 +346,12 @@
   extraction_experiment.py   data/CUAD_v1.json             extraction_results.csv
   prepare_cuad.py            (인터넷)                      data/CUAD_v1.json
   renewal_extract.py         PDF, prompts.py               extractions/*.json
+  renewal_evaluate.py        CUAD, prompts.py              renewal_eval_<셋>_<버전>.csv
   renewal_workflow.py        PDF, (fixtures/*.json)        contract_tasks.db, extractions/*.json
 
   * common.py를 import 하는 파일: multi_clause, sample_check, batch_evaluate,
-    rescore_results, prompt_experiment, retrieval_experiment, extraction_experiment
+    rescore_results, prompt_experiment, retrieval_experiment, extraction_experiment,
+    renewal_rules, renewal_extract, renewal_evaluate
   * prompts.py를 import 하는 파일: batch_evaluate, prompt_experiment, renewal_extract
   * .env(API 키)를 읽는 파일: multi_clause, sample_check, batch_evaluate,
     prompt_experiment, extraction_experiment, API_connet_test

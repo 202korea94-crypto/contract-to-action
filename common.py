@@ -191,6 +191,90 @@ def split_expiration_sets(dataset):
     return {"test": test, "dev": dev + extra_pos + extra_neg, "eligible": eligible}
 
 
+# ===== 자동갱신 평가용: 평가셋 / 개발셋 분리 =====
+RENEWAL_MAX_CHARS = 50000   # 자동갱신 정답이 15,000자 이하에서는 18건뿐이라 범위를 넓힘 (337건 대상)
+
+# 층(stratum)별 건수 — 층마다 따로 뽑아야 "통지일수가 있는 계약"이 충분히 들어간다
+RENEWAL_STRATA = {
+    #  층 이름          (평가셋, 개발셋)
+    "notice_days":      (20, 10),   # 자동갱신 + 통지일수가 "N days"로 명확
+    "renewal_other":    (10, 5),    # 자동갱신은 있으나 통지일수가 없거나 일 단위가 아님
+    "no_renewal":       (20, 10),   # 자동갱신 조항 없음
+}
+
+
+def get_answers(contract, category):
+    """CUAD 항목(예: "Renewal Term")의 정답 문장 목록. 없으면 빈 리스트."""
+    for paragraph in contract["paragraphs"]:
+        for qa in paragraph["qas"]:
+            if f'"{category}"' in qa["question"]:
+                return [a["text"] for a in qa.get("answers", []) if a.get("text", "").strip()]
+    return []
+
+
+def parse_gold_notice_days(notice_answers):
+    """CUAD 'Notice Period To Terminate Renewal' 정답 문장에서 통지일수를 읽는다.
+    "N days" 형태의 숫자가 정확히 한 종류일 때만 정수로 돌려주고,
+    월 단위·영업일·숫자 여러 개처럼 애매하면 None (= 일수 정답으로 쓰지 않음)."""
+    text = " ".join(notice_answers)
+    if re.search(r"business\s+days?", text, re.I):
+        return None   # 영업일은 달력일 계산 규칙과 다르므로 일수 정답으로 쓰지 않는다
+    numbers = {int(n) for n in re.findall(r"\(?(\d+)\)?\s*(?:calendar\s+)?days?\b", text, re.I)}
+    return numbers.pop() if len(numbers) == 1 else None
+
+
+def renewal_gold(contract):
+    """계약서 1건의 자동갱신 정답 정보."""
+    renewal = get_answers(contract, "Renewal Term")
+    notice = get_answers(contract, "Notice Period To Terminate Renewal")
+    has_renewal = bool(renewal or notice)
+    days = parse_gold_notice_days(notice) if notice else None
+
+    if has_renewal and days is not None:
+        stratum = "notice_days"
+    elif has_renewal:
+        stratum = "renewal_other"
+    else:
+        stratum = "no_renewal"
+
+    return {
+        "has_renewal": has_renewal,
+        "notice_days": days,
+        "renewal_spans": renewal,
+        "notice_spans": notice,
+        "stratum": stratum,
+    }
+
+
+def split_renewal_sets(dataset):
+    """자동갱신 평가용 평가셋·개발셋. CUAD 순서대로 층별로 평가셋을 먼저 채우고 남는 것을 개발셋으로.
+    무작위가 없어 언제 실행해도 같은 결과가 나온다.
+    반환: {"test": [...], "dev": [...], "eligible": n}
+    각 원소: {"contract", "context", "gold"}"""
+    test = {k: [] for k in RENEWAL_STRATA}
+    dev = {k: [] for k in RENEWAL_STRATA}
+    eligible = 0
+
+    for contract in dataset["data"]:
+        context = contract["paragraphs"][0]["context"]
+        if len(context) > RENEWAL_MAX_CHARS:
+            continue
+        eligible += 1
+
+        gold = renewal_gold(contract)
+        k = gold["stratum"]
+        n_test, n_dev = RENEWAL_STRATA[k]
+        sample = {"contract": contract["title"], "context": context, "gold": gold}
+
+        if len(test[k]) < n_test:
+            test[k].append(sample)
+        elif len(dev[k]) < n_dev:
+            dev[k].append(sample)
+
+    flat = lambda groups: [s for k in RENEWAL_STRATA for s in groups[k]]
+    return {"test": flat(test), "dev": flat(dev), "eligible": eligible}
+
+
 def find_contract(dataset, prefix):
     for contract in dataset["data"]:
         if contract["title"].startswith(prefix):

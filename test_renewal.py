@@ -296,3 +296,50 @@ def test_non_json_answer_raises():
 def test_unknown_prompt_raises():
     with pytest.raises(ValueError):
         extract_renewal(SOURCE, "r999", client=FakeClient(ok_extraction()))
+
+
+# ===== 5. 자동갱신 평가 채점 규칙 (renewal_evaluate) =====
+from common import parse_gold_notice_days
+from renewal_evaluate import score
+
+
+@pytest.mark.parametrize("spans, expected", [
+    (["at least sixty (60) days prior to the end of the term"], 60),
+    (["ninety (90) days' written notice"], 90),
+    (["30 days before expiration"], 30),
+    (["three (3) months prior written notice"], None),          # 월 단위 → 일수 정답 아님
+    (["ten (10) business days"], None),                         # 영업일 → 제외
+    (["30 days ... or 60 days for the Licensee"], None),        # 숫자 두 종류 → 애매
+])
+def test_parse_gold_notice_days(spans, expected):
+    assert parse_gold_notice_days(spans) == expected
+
+
+def gold_sample(has_renewal=True, days=60):
+    return {"gold": {"has_renewal": has_renewal, "notice_days": days,
+                     "renewal_spans": [REN_EV], "notice_spans": []}}
+
+
+def test_score_false_accept_when_ready_but_wrong_days():
+    # AI가 원문에 없는 숫자를 냈지만 근거 문장도 그 숫자로 맞춰 꾸며 낸 상황은 BLOCKED 되므로,
+    # 여기서는 '검증 통과 + 정답과 다름'을 직접 만들어 채점 로직만 확인한다
+    result = {"status": "READY", "notice_days": 60, "errors": []}
+    row = score(gold_sample(days=90), ok_extraction(), result)
+    assert row["false_accept"] is True
+    assert row["notice_correct"] is False
+
+
+def test_score_missed_task():
+    result = {"status": "NOT_APPLICABLE", "notice_days": None, "errors": []}
+    row = score(gold_sample(), ok_extraction(auto_renewal=False), result)
+    assert row["missed_task"] is True
+    assert row["renewal_correct"] is False
+    assert row["notice_correct"] is True      # AI가 낸 60일 자체는 맞음 (검증 결과와 별개로 채점)
+
+
+def test_score_correct_case():
+    result = validate_renewal(ok_extraction(), SOURCE, today=TODAY)
+    row = score(gold_sample(), ok_extraction(), result)
+    assert row["status"] == "READY"
+    assert row["false_accept"] is False and row["missed_task"] is False
+    assert row["renewal_correct"] is True and row["notice_correct"] is True
