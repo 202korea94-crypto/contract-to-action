@@ -34,6 +34,8 @@ import re
 
 from common import verify_evidence, normalize_text
 
+RULES_VERSION = "v3"         # 평가 결과에 기록해 어떤 규칙으로 판정했는지 남긴다
+
 MAX_NOTICE_DAYS = 365        # 이보다 큰 통지일수는 추출 오류로 의심
 MAX_TERM_YEARS = 50          # 이보다 긴 계약기간은 추출 오류로 의심
 TERM_UNITS = ("years", "months", "days")
@@ -71,10 +73,15 @@ def parse_notice_days(value):
 
 
 def parse_term_length(value):
-    """{"value": 3, "unit": "years"} 형태 확인. 틀리면 None."""
+    """{"value": 3, "unit": "years"} 형태 확인. 틀리면 None.
+    v3: 단수형("year")·대문자("Years")는 같은 단위로 본다 (내용이 아닌 표기 차이)."""
     if not isinstance(value, dict):
         return None
     number, unit = value.get("value"), value.get("unit")
+    if isinstance(unit, str):
+        unit = unit.strip().lower()
+        if unit in ("year", "month", "day"):
+            unit += "s"
     if isinstance(number, bool) or not isinstance(number, int) or unit not in TERM_UNITS:
         return None
     limit = {"years": MAX_TERM_YEARS, "months": MAX_TERM_YEARS * 12, "days": MAX_TERM_YEARS * 366}[unit]
@@ -98,11 +105,24 @@ def date_mentioned(target, evidence):
     """날짜가 근거 문장에 실제로 적혀 있는지 확인한다.
     영문 계약서의 대표 표기 몇 가지만 확인한다 (예: December 31, 2028 / 31 December 2028 / 2028-12-31).
     못 찾으면 '틀렸다'가 아니라 '코드로 확인 불가 → 사람 확인'으로 처리한다."""
-    text = normalize_text(" ".join(as_list(evidence))).lower().replace(",", "")
+    text = normalize_text(" ".join(as_list(evidence))).lower()
+    # v3: 표기 차이 정리 — 쉼표 제거, 빈칸 표시 밑줄(_Dec. 8_) 제거, 약어 마침표(Dec.) 제거
+    text = re.sub(r"[,_]", " ", text)
+    text = re.sub(r"\b(jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.", r"\1", text)
+    text = re.sub(r"\s+", " ", text)
+
     month = target.strftime("%B").lower()
+    abbr = target.strftime("%b").lower()                       # dec
     day, year = target.day, target.year
 
+    # "12th day of May 2003" / "the 8 day of December, 2005" (계약서 서문에 흔한 표기)
+    if re.search(rf"\b{day}(st|nd|rd|th)? day of ({month}|{abbr}) {year}\b", text):
+        return True
+
     candidates = [
+        f"{abbr} {day} {year}",                # dec 8 2005
+        f"{abbr} {day:02d} {year}",
+        "sept " + f"{day} {year}" if target.month == 9 else None,
         f"{month} {day} {year}",               # december 31 2028
         f"{month} {day:02d} {year}",           # december 01 2028
         f"{month} {day}st {year}", f"{month} {day}nd {year}",
@@ -111,7 +131,30 @@ def date_mentioned(target, evidence):
         target.isoformat(),                    # 2028-12-31
         f"{target.month}/{day}/{year}",        # 12/31/2028
     ]
-    return any(c in text for c in candidates)
+    return any(c and c in text for c in candidates)
+
+
+# 계약서 자신의 날짜를 가리키는 표현 → 서문의 체결일이 곧 기산일
+SELF_DATE_REFERENCES = (
+    "date first above written", "date first written above", "date first set forth above",
+    "date hereof", "date of this agreement", "date of this document", "date of execution",
+)
+
+
+def start_reference_matches(start_text, start_evidence):
+    """v3: AI가 제시한 기산일이 '기산 기준'과 같은 것을 가리키는지 확인한다.
+    예: 기산 기준이 "the Effective Date"이면, 기산일 근거 문장에 "Effective Date"가 함께 있어야 한다.
+    (개발셋 ATMOS: 기산 기준은 '완공 및 최초 인도일'인데 계약 체결일을 기산일로 가져온 오류를 막기 위함)
+    - 기산 기준이 계약서 자신의 날짜("date first above written" 등)면 서문 날짜로 인정한다.
+    - 기산 기준 표현이 없으면 확인할 수 없으므로 인정하지 않는다."""
+    reference = normalize_text(start_text).lower().strip(' "\'')
+    reference = re.sub(r"^the\s+", "", reference)
+    if not reference:
+        return False
+    if any(ref in reference for ref in SELF_DATE_REFERENCES):
+        return True
+    evidence = normalize_text(" ".join(as_list(start_evidence))).lower().replace('"', "").replace("“", "").replace("”", "")
+    return reference in evidence
 
 
 def number_mentioned(number, evidence):
@@ -267,6 +310,10 @@ def validate_renewal(extraction, source_text, today=None,
         start_from_contract = parse_iso_date(extraction.get("term_start_date"))
         if start_from_contract and not (start_ev and date_mentioned(start_from_contract, start_ev)):
             warnings.append(f"AI가 제시한 기산일({start_from_contract})을 근거 문장에서 확인하지 못해 사용하지 않습니다.")
+            start_from_contract = None
+        elif start_from_contract and not start_reference_matches(extraction.get("term_start_text"), start_ev):
+            warnings.append(f"AI가 제시한 기산일({start_from_contract})의 근거 문장이 기산 기준"
+                            f"('{extraction.get('term_start_text')}')과 같은 것을 가리키는지 확인할 수 없어 사용하지 않습니다.")
             start_from_contract = None
 
         if start_date_input is not None:

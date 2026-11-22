@@ -17,6 +17,8 @@ CUAD 정답과의 대응 (가정: 정확히 같은 개념은 아님)
   python renewal_evaluate.py --set dev --prompt r2     ← 먼저 개발셋 25건
   python renewal_evaluate.py --set test                ← 프롬프트 확정 후 평가셋 50건 (1회만)
   python renewal_evaluate.py --set dev --max-calls 3   ← 처음엔 3건만 시험
+  python renewal_evaluate.py --set dev --prompt r2 --revalidate
+      ← API 호출 없이, 저장된 AI 답변을 현재 검증 규칙으로 다시 판정 (규칙만 바꿨을 때)
   중간에 멈춰도 다시 실행하면 이어서 진행한다.
 """
 
@@ -31,7 +33,7 @@ from openai import AuthenticationError
 from common import load_cuad, split_renewal_sets, best_f1
 from prompts import RENEWAL_PROMPTS
 from renewal_extract import extract_renewal
-from renewal_rules import validate_renewal, parse_notice_days, as_list
+from renewal_rules import validate_renewal, parse_notice_days, as_list, RULES_VERSION
 
 folder = Path(__file__).parent
 
@@ -42,7 +44,7 @@ FIELDNAMES = [
     "contract", "stratum", "gold_renewal", "gold_notice_days",
     "pred_renewal", "pred_notice_days", "pred_expiration_date",
     "pred_term_length", "pred_term_start_text", "pred_term_start_date",
-    "status", "expiration_source", "errors",
+    "rules_version", "status", "expiration_source", "errors",
     "renewal_correct", "notice_correct", "evidence_f1",
     "false_accept", "missed_task",
     "expiration_evidence", "renewal_evidence", "start_evidence",
@@ -92,6 +94,7 @@ def score(sample, extraction, result):
                             if extraction.get("term_length") else "",
         "pred_term_start_text": extraction.get("term_start_text") or "",
         "pred_term_start_date": extraction.get("term_start_date") or "",
+        "rules_version": RULES_VERSION,
         "status": status,
         "expiration_source": result.get("expiration_source") or "",
         "errors": " / ".join(result["errors"]),
@@ -109,6 +112,74 @@ def score(sample, extraction, result):
 
 def is_true(v):
     return str(v).strip().lower() == "true"
+
+
+def extraction_from_row(row):
+    """저장된 CSV 한 줄 → AI 추출 결과 dict (재판정용). AI가 낸 값을 그대로 복원한다."""
+    def bool_or_raw(v):
+        return {"True": True, "False": False, "": None}.get(v, v)
+
+    def int_or_none(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
+    def json_or(v, default):
+        try:
+            return json.loads(v) if v else default
+        except json.JSONDecodeError:
+            return default
+
+    return {
+        "auto_renewal": bool_or_raw(row["pred_renewal"]),
+        "expiration_date": row["pred_expiration_date"] or None,
+        "term_length": json_or(row.get("pred_term_length"), None),
+        "term_start_text": row.get("pred_term_start_text", ""),
+        "term_start_date": row.get("pred_term_start_date") or None,
+        "notice_days": int_or_none(row["pred_notice_days"]),
+        "expiration_evidence": json_or(row.get("expiration_evidence"), []),
+        "renewal_evidence": json_or(row.get("renewal_evidence"), []),
+        "start_evidence": json_or(row.get("start_evidence"), []),
+    }
+
+
+def revalidate(samples, source_csv, output):
+    """API 호출 없이 재판정. 검증 규칙을 고친 뒤 효과를 비용 없이 확인할 때 쓴다."""
+    if not source_csv.exists():
+        raise FileNotFoundError(f"{source_csv.name} 이 없습니다. 먼저 평가를 실행하세요.")
+
+    with open(source_csv, encoding="utf-8-sig", newline="") as f:
+        saved = {r["contract"]: r for r in csv.DictReader(f)}
+
+    if "renewal_evidence" not in next(iter(saved.values()), {}):
+        raise ValueError("이 CSV에는 AI 근거 문장이 저장되어 있지 않아 재판정할 수 없습니다 (r1 결과 등).")
+
+    rows = []
+    for sample in samples:
+        old = saved.get(sample["contract"])
+        if old is None:
+            continue
+        extraction = extraction_from_row(old)
+        result = validate_renewal(extraction, sample["context"], today=EVAL_TODAY)
+        rows.append({
+            "contract": sample["contract"],
+            "stratum": sample["gold"]["stratum"],
+            "gold_renewal": sample["gold"]["has_renewal"],
+            "gold_notice_days": sample["gold"]["notice_days"] if sample["gold"]["notice_days"] is not None else "",
+            **score(sample, extraction, result),
+            "input_tokens": old.get("input_tokens", 0),
+            "output_tokens": old.get("output_tokens", 0),
+        })
+
+    with open(output, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        w.writeheader()
+        w.writerows(rows)
+
+    changed = sum(saved[r["contract"]]["status"] != r["status"] for r in rows)
+    print(f"재판정: {len(rows)}건, 판정이 바뀐 건 {changed}건 (규칙 {RULES_VERSION})")
+    return rows
 
 
 def summarize(rows, set_name, prompt):
@@ -151,10 +222,19 @@ def main():
     parser.add_argument("--set", choices=["dev", "test"], required=True)
     parser.add_argument("--prompt", default="r2", choices=list(RENEWAL_PROMPTS))
     parser.add_argument("--max-calls", type=int, default=None, help="이번 실행에서 새로 호출할 최대 건수")
+    parser.add_argument("--revalidate", action="store_true",
+                        help="API 호출 없이 저장된 AI 답변을 현재 규칙으로 재판정")
     args = parser.parse_args()
 
     samples = split_renewal_sets(load_cuad())[args.set]
     output = folder / f"renewal_eval_{args.set}_{args.prompt}.csv"
+
+    if args.revalidate:
+        new_output = folder / f"renewal_eval_{args.set}_{args.prompt}_rules{RULES_VERSION}.csv"
+        rows = revalidate(samples, output, new_output)
+        summarize(rows, args.set, f"{args.prompt} + 규칙 {RULES_VERSION}")
+        print("\n결과 저장:", new_output)
+        return
 
     # 이어서 실행
     done = {}

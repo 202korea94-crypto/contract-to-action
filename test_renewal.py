@@ -472,3 +472,60 @@ def test_needs_input_cannot_be_approved(conn):
     rid = task_store.create_review(conn, "term.pdf", "sha-term", term_extraction(), result)
     with pytest.raises(task_store.ApprovalError):
         task_store.decide(conn, rid, "APPROVED", "홍길동")
+
+
+# ===== 7. 규칙 v3: 개발셋 r2 검토에서 나온 실제 사례 =====
+from renewal_rules import start_reference_matches, parse_term_length
+
+
+@pytest.mark.parametrize("target, sentence", [
+    (date(2005, 12, 8), 'shall be effective as of _Dec. 8, 2005  (hereinafter  "Effective  Date")'),   # LEGACYTECH
+    (date(2003, 5, 12), "This Agreement is made on this 12th day of May 2003 by and between"),        # BOLIVAR
+    (date(2017, 9, 5), "dated as of Sept. 5, 2017"),
+    (date(2010, 3, 18), 'entered into as of March 18, 2010 (the "Effective Date")'),                  # AURA (원래도 통과)
+])
+def test_date_mentioned_v3_formats(target, sentence):
+    assert date_mentioned(target, sentence)
+
+
+def test_date_mentioned_still_rejects_wrong_day():
+    assert not date_mentioned(date(2003, 5, 13), "made on this 12th day of May 2003")
+    assert not date_mentioned(date(2005, 12, 8), "effective as of Dec. 18, 2005")
+
+
+@pytest.mark.parametrize("unit", ["year", "Years", " YEAR "])
+def test_term_unit_singular_and_case(unit):
+    assert parse_term_length({"value": 1, "unit": unit}) == {"value": 1, "unit": "years"}
+
+
+@pytest.mark.parametrize("start_text, evidence, expected", [
+    ("the Effective Date", 'entered into as of March 18, 2010 (the "Effective Date")', True),
+    ("the date first above written", "MAINTENANCE AGREEMENT, dated as of July 23, 2003", True),
+    # ATMOS: 기산 기준은 '완공·인도일'인데 근거는 계약 체결일 문장 → 같은 것이라 볼 수 없음
+    ("the date of physical completion of and initial deliveries on",
+     'THIS AGREEMENT ("Agreement"), entered into on May 20, 1992, is between', False),
+    ("the date signed", "is made and entered into this 17th day of May, 2017", False),
+    ("", "dated as of July 23, 2003", False),
+])
+def test_start_reference_matches(start_text, evidence, expected):
+    assert start_reference_matches(start_text, [evidence]) is expected
+
+
+def test_atmos_like_case_goes_to_needs_input_not_ready():
+    src = ('THIS AGREEMENT ("Agreement"), entered into on May 20, 1992, is between A and B.\n'
+           "This Agreement shall be effective as of the date of physical completion of and initial deliveries on "
+           "the Pipeline and shall continue for a primary term of ten (10) years and shall automatically renew "
+           "month to month unless terminated upon sixty (60) days written notice.")
+    ext = {
+        "auto_renewal": True, "expiration_date": None,
+        "term_length": {"value": 10, "unit": "years"},
+        "term_start_text": "the date of physical completion of and initial deliveries on",
+        "term_start_date": "1992-05-20",
+        "notice_days": 60,
+        "expiration_evidence": [src.split("\n")[1]],
+        "renewal_evidence": [src.split("\n")[1]],
+        "start_evidence": [src.split("\n")[0]],
+    }
+    result = validate_renewal(ext, src, today=TODAY)
+    assert result["status"] == "NEEDS_INPUT"           # v2에서는 READY 였음 (잘못된 기산일 사용)
+    assert any("기산 기준" in w for w in result["warnings"])
