@@ -796,3 +796,65 @@ def test_renewal_sets_do_not_overlap_and_keep_sizes():
     assert not names["test"] & names["dev"]
     assert not names["test"] & names["test2"]
     assert not names["dev"] & names["test2"]
+
+
+# ===== 11. 규칙 v6: 통지기간 근거 구분, 하이픈 기간 표기 =====
+SOURCE_TERMINATION_RIGHT = (
+    "This Agreement will be in effect until December 31, 2028 and will automatically renew for successive "
+    "one (1) year periods. This Agreement may be canceled at any time without cause, by either party upon "
+    "ninety (90) days written notice to the other party."
+)
+TR_EXP_EV = "This Agreement will be in effect until December 31, 2028 and will automatically renew for successive one (1) year periods."
+TR_NOTICE_EV = ("This Agreement may be canceled at any time without cause, by either party upon "
+                "ninety (90) days written notice to the other party.")
+
+
+def termination_right_extraction(**changes):
+    data = {"auto_renewal": True, "expiration_date": "2028-12-31", "notice_days": 90,
+            "expiration_evidence": [TR_EXP_EV], "renewal_evidence": [TR_EXP_EV, TR_NOTICE_EV]}
+    data.update(changes)
+    return data
+
+
+def test_termination_right_notice_is_not_used_automatically():
+    # 두 번째 평가셋 NETGEAR 형태: 90일은 '언제든 해지' 통지기간 → READY 로 보내지 않고 담당자 확인
+    result = validate_renewal(termination_right_extraction(), SOURCE_TERMINATION_RIGHT, today=TODAY)
+    assert result["status"] == "NEEDS_INPUT"
+    assert result["needs"] == ["notice_period"]
+    assert any("해지권" in w for w in result["warnings"])
+    assert result["notice_deadline"] is None
+
+
+def test_termination_right_confirmed_by_reviewer_becomes_ready():
+    result = validate_renewal(termination_right_extraction(), SOURCE_TERMINATION_RIGHT, today=TODAY,
+                              notice_input={"value": 90, "unit": "days"})
+    assert result["status"] == "READY"
+    assert result["notice_source"] == "담당자 입력"
+    assert result["notice_deadline"] == "2028-10-02"
+
+
+@pytest.mark.parametrize("sentence", [
+    "unless either party gives written notice of non-renewal at least sixty (60) days before the end of the term.",
+    "Either party may give notice of its intention not to renew at least sixty (60) days in advance.",
+    "upon written notice of termination no later than sixty (60) days prior to the expiration of the relevant Term",
+    "provided either party does not provide sixty (60) days notice of termination prior to the renewal date",
+])
+def test_nonrenewal_cue_recognized(sentence):
+    from renewal_rules import NONRENEWAL_CUE
+    assert NONRENEWAL_CUE.search(sentence)
+
+
+@pytest.mark.parametrize("sentence", [
+    "This Agreement may be canceled at any time without cause upon ninety (90) days written notice.",
+    "Either Party may terminate this Agreement for any reason following the Initial Term upon ninety (90) days written notice.",
+])
+def test_termination_right_has_no_nonrenewal_cue(sentence):
+    from renewal_rules import NONRENEWAL_CUE
+    assert not NONRENEWAL_CUE.search(sentence)
+
+
+def test_hyphenated_term_is_recognized():
+    from renewal_rules import term_mentioned
+    assert term_mentioned({"value": 4, "unit": "years"}, ["shall continue until the four-year anniversary"])
+    assert term_mentioned({"value": 12, "unit": "months"}, ["for an initial 12-month period"])
+    assert not term_mentioned({"value": 4, "unit": "years"}, ["for twenty-four years"])

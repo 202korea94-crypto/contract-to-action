@@ -13,6 +13,7 @@ renewal_rules.py — 자동갱신 통지기한 계산과 검증 규칙 [PY 전�
   NEEDS_INPUT    : 근거는 맞지만 담당자 입력이 필요한 값이 있음 → 입력하면 다시 검증한다
                    - 기산일(계약 시작일)이 계약서에 날짜로 없음
                    - 통지기간이 일(day) 단위가 아니거나(주·월) AI가 확정하지 못함 (v5)
+                   - 통지기간 근거가 갱신 거절 통지가 아니라 해지권 조항으로 보임 (v6)
   READY          : 검증 통과 → 담당자 승인 대기로 보낼 수 있음
 
 만료일을 정하는 세 가지 경로 (expiration_source)
@@ -37,7 +38,7 @@ import re
 
 from common import verify_evidence, normalize_text
 
-RULES_VERSION = "v5"         # 평가 결과에 기록해 어떤 규칙으로 판정했는지 남긴다
+RULES_VERSION = "v6"         # 평가 결과에 기록해 어떤 규칙으로 판정했는지 남긴다
 
 MAX_NOTICE_DAYS = 365        # 이보다 큰 통지일수는 추출 오류로 의심
 MAX_TERM_YEARS = 50          # 이보다 긴 계약기간은 추출 오류로 의심
@@ -73,6 +74,16 @@ RENEWAL_HINT_PATTERNS = [
     r"(?:intent(?:ion)?|elect(?:s|ion)?)\s+not\s+to\s+(?:renew|extend)",   # intention not to renew
 ]
 _RENEWAL_HINT_RX = [re.compile(p, re.IGNORECASE) for p in RENEWAL_HINT_PATTERNS]
+
+# 통지기간 근거 구분(v6): 갱신을 '거절'하는 통지인지 보여주는 표현.
+# 통지일수가 적힌 근거 문장에 이런 표현이 하나도 없으면, 그 숫자는 "언제든 90일 통지로 해지할 수 있다" 같은
+# 해지권 조항의 통지기간일 수 있다 (두 번째 평가셋 NETGEAR·KUBIENT 사례).
+# 표현 목록은 개발셋 25건으로만 만들었다 (Euromedia·ATMOS를 구분하고 나머지는 통과).
+NONRENEWAL_CUE = re.compile(
+    r"not\s+to\s+(?:renew|extend)|non-?\s?renewal|(?:desire|intention|intent|election|elect)\s+not\s+to"
+    r"|(?:prior\s+to|before|preceding|in\s+advance\s+of)\s+(?:the\s+)?(?:\w+\s+){0,3}?"
+    r"(?:expiration|expiry|end|renewal|anniversary|conclusion|termination\s+of\s+the\s+(?:then|initial|current))",
+    re.IGNORECASE)
 HINT_CONTEXT_CHARS = 120     # 걸린 표현 앞뒤로 보여줄 글자 수
 MAX_HINTS = 3                # 화면에 보여줄 최대 개수
 
@@ -199,7 +210,8 @@ def term_mentioned(term, evidence):
     numbers = [str(term["value"])]
     if term["value"] in NUMBER_WORDS:
         numbers.append(NUMBER_WORDS[term["value"]])
-    pattern = rf"(?<![\w-])({'|'.join(numbers)})(?![\w-])[\s()\d-]*{unit}"
+    # "three (3) years" 와 "four-year"(하이픈 표기, v6) 둘 다 인정. "twenty-four" 의 four 는 앞의 '-' 때문에 제외.
+    pattern = rf"(?<![\w-])({'|'.join(numbers)})(?:-|(?![\w-])[\s()\d-]*){unit}"
     return re.search(pattern, text) is not None
 
 
@@ -382,9 +394,19 @@ def validate_renewal(extraction, source_text, today=None,
     needs = []                    # 담당자가 입력해야 할 값
     period, notice_source = None, None
     raw_days = extraction.get("notice_days")
-    if raw_days is None:
+
+    # (3-0) AI가 숫자를 냈더라도, 그 숫자가 적힌 근거 문장에 '갱신 거절' 표현이 없으면 해지권 조항일 수 있다 (v6)
+    basis_unclear = False
+    if raw_days is not None:
+        days_checked = parse_notice_days(raw_days)
+        if days_checked is not None:
+            hits = [s for s in ren_ev if number_mentioned(days_checked, [s])]
+            basis_unclear = bool(hits) and not any(NONRENEWAL_CUE.search(normalize_text(s)) for s in hits)
+
+    if raw_days is None or basis_unclear:
         # (3-a) AI가 null: 프롬프트상 "주·월 단위이거나 통지기간을 확정 못함"이라는 뜻.
-        #       AI에게 환산을 시키지 않고, 근거 문장을 본 담당자가 단위째 입력한다.
+        #       또는 AI 숫자의 근거가 해지권 조항으로 보임(v6).
+        #       AI에게 환산·해석을 시키지 않고, 근거 문장을 본 담당자가 단위째 입력한다.
         if notice_input is not None:
             period = parse_notice_period(notice_input)
             if period is None:
@@ -398,9 +420,14 @@ def validate_renewal(extraction, source_text, today=None,
                                     "원문의 통지 조항을 다시 확인하세요.")
         else:
             needs.append("notice_period")
-            warnings.append("통지기간이 일(day) 단위로 확정되지 않았습니다 (주·월 단위이거나 통지 조항 없음). "
-                            "근거 문장을 보고 담당자가 통지기간을 입력해야 합니다. "
-                            "통지 조항이 없다면 반려하세요.")
+            if basis_unclear:
+                warnings.append(f"AI가 낸 통지일수({days_checked}일)의 근거 문장에 '갱신 거절' 표현이 없습니다. "
+                                "'언제든 통지로 해지할 수 있다'는 해지권 조항일 수 있어 그대로 쓰지 않습니다. "
+                                "갱신을 막는 데 쓸 통지기간이 맞으면 담당자가 입력하고, 아니면 반려하세요.")
+            else:
+                warnings.append("통지기간이 일(day) 단위로 확정되지 않았습니다 (주·월 단위이거나 통지 조항 없음). "
+                                "근거 문장을 보고 담당자가 통지기간을 입력해야 합니다. "
+                                "통지 조항이 없다면 반려하세요.")
     else:
         # (3-b) AI가 숫자를 냄: 형식 + 근거 문장과 교차 확인 (틀리면 AI 오류로 보고 BLOCKED)
         notice_days = parse_notice_days(raw_days)
