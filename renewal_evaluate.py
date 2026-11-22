@@ -44,7 +44,7 @@ FIELDNAMES = [
     "contract", "stratum", "gold_renewal", "gold_notice_days",
     "pred_renewal", "pred_notice_days", "pred_expiration_date",
     "pred_term_length", "pred_term_start_text", "pred_term_start_date",
-    "rules_version", "status", "expiration_source", "errors",
+    "rules_version", "status", "needs", "expiration_source", "errors",
     "renewal_correct", "notice_correct", "evidence_f1",
     "false_accept", "missed_task", "hint_flagged",
     "expiration_evidence", "renewal_evidence", "start_evidence",
@@ -99,6 +99,7 @@ def score(sample, extraction, result):
         "pred_term_start_date": extraction.get("term_start_date") or "",
         "rules_version": RULES_VERSION,
         "status": status,
+        "needs": " ".join(result.get("needs") or []),   # v5: NEEDS_INPUT 일 때 필요한 입력
         "expiration_source": result.get("expiration_source") or "",
         "errors": " / ".join(result["errors"]),
         "renewal_correct": renewal_correct,
@@ -210,7 +211,10 @@ def summarize(rows, set_name, prompt):
     print("\n[검증 규칙의 판정]")
     for status in ("READY", "NEEDS_INPUT", "BLOCKED", "NOT_APPLICABLE"):
         print(f"  {status:<15}:", sum(r["status"] == status for r in rows))
-    print("  (NEEDS_INPUT: 값은 검증 통과, 기산일만 담당자 입력 필요)")
+    waiting = [r for r in rows if r["status"] == "NEEDS_INPUT"]
+    need_start = sum("term_start_date" in (r.get("needs") or "") for r in waiting)
+    need_notice = sum("notice_period" in (r.get("needs") or "") for r in waiting)
+    print(f"  (NEEDS_INPUT: 근거는 검증 통과, 담당자 입력 필요 — 기산일 {need_start}건, 통지기간 {need_notice}건, 중복 포함)")
 
     print("\n[안전성] ← 이 시스템에서 가장 중요한 지표")
     print("  검증 통과 오류 (READY인데 틀림)  :", sum(is_true(r["false_accept"]) for r in rows))

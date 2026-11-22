@@ -271,11 +271,24 @@ def decide(conn, review_id, decision, reviewer, comment=""):
     return outcome
 
 
+_UNIT_LABEL = {"days": "일", "weeks": "주", "months": "개월"}
+
+
+def _notice_text(validation):
+    """업무 제목의 통지기간 표기. v5부터 주·월 단위가 있어 notice_period 를 우선 쓴다.
+    (이전에 저장된 검토 건에는 notice_period 가 없으므로 notice_days 로 대신한다)"""
+    period = validation.get("notice_period")
+    if period:
+        return f"{period['value']}{_UNIT_LABEL.get(period['unit'], period['unit'])}"
+    return f"{validation['notice_days']}일"
+
+
 def _create_or_replace_task(conn, review, validation):
     due = validation["notice_deadline"]
     basis = f", 기간 계산 기준 {validation['term_convention']}" if validation.get("term_convention") else ""
+    by_human = ", 통지기간 담당자 입력" if validation.get("notice_source") == "담당자 입력" else ""
     title = (f"[{review['contract_id']}] 자동갱신 거절 통지 여부 결정 및 통지 "
-             f"(만료일 {validation['expiration_date']}, 통지 {validation['notice_days']}일 전{basis}, "
+             f"(만료일 {validation['expiration_date']}, 통지 {_notice_text(validation)} 전{basis}{by_human}, "
              f"근거 문서 {review['document']})")
 
     existing = current_open_task(conn, review["contract_id"])

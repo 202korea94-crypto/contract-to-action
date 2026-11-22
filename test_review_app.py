@@ -21,6 +21,7 @@ SCENARIO = {
     "term": "③ 기간형 — 기산일 입력이 필요한 계약",
     "amended": "④ 조건 변경 — ①의 개정 계약서",
     "missed": "⑤ 누락 방지 — AI가 자동갱신을 놓친 경우",
+    "weeks": "⑥ 통지기간 입력 — 주 단위 통지기간",
 }
 
 
@@ -96,6 +97,23 @@ def test_missed_renewal_is_surfaced_not_skipped(app):
     assert "원문에서 찾은 자동갱신 표현" in texts(app.markdown)
     assert app.button(key="approve").disabled is True
     assert app.button(key="reject").disabled is False
+
+
+def test_weeks_scenario_needs_notice_then_ready_and_approve(app):
+    load(app, "weeks")
+    assert "NEEDS_INPUT" in texts(app.info)
+    assert app.button(key="approve").disabled is True
+    app.number_input(key="notice_value").set_value(6)
+    app.selectbox(key="notice_unit").select("weeks")
+    app.button(key="apply_notice").click()
+    app.run()
+    assert not app.exception, app.exception
+    assert "READY" in texts(app.success)
+    app.button(key="approve").click()
+    app.run()
+    opened, _ = open_tasks(app)
+    assert len(opened) == 1 and opened[0]["due_date"] == "2029-01-17"     # 2029-02-28 − 42일
+    assert "6주" in opened[0]["title"]
 
 
 def test_term_scenario_needs_start_date_then_ready(app):

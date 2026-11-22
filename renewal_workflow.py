@@ -27,7 +27,7 @@ import argparse
 import json
 
 from renewal_extract import read_pdf, extract_renewal, save_extraction, DEFAULT_PROMPT
-from renewal_rules import validate_renewal, as_list, CONVENTIONS, DEFAULT_CONVENTION
+from renewal_rules import validate_renewal, as_list, parse_notice_period, notice_label, CONVENTIONS, DEFAULT_CONVENTION
 import task_store
 
 folder = Path(__file__).parent
@@ -46,6 +46,7 @@ def show_review(extraction, result):
               f"기산 기준: {extraction.get('term_start_text') or '-'}  "
               f"기산일: {extraction.get('term_start_date') or '계약서에 없음'}")
     print(f"통지일수 (AI)  : {extraction.get('notice_days')}")
+    print(f"통지기간 (확정): {notice_label(result.get('notice_period'))}  ({result.get('notice_source') or '-'})")
     print(f"만료일 (확정)  : {result['expiration_date']}  ← {result.get('expiration_source') or '-'}")
     print(f"통지기한 (계산): {result['notice_deadline']}   ← Python 계산값")
     for label, field in (("만료일·계약기간 근거", "expiration_evidence"),
@@ -118,6 +119,8 @@ def main():
     parser.add_argument("--comment", default="")
     parser.add_argument("--today", help="기준일 YYYY-MM-DD (기한 경과 시연용, 기본: 오늘)")
     parser.add_argument("--start-date", help="기산일 YYYY-MM-DD (계약서에 날짜가 없을 때 담당자 입력)")
+    parser.add_argument("--notice", help='통지기간 담당자 입력, 예: "6 weeks", "3 months", "45 days" '
+                                         "(AI가 일 단위로 확정하지 못했을 때)")
     parser.add_argument("--convention", choices=CONVENTIONS, default=DEFAULT_CONVENTION,
                         help="기간 계산 기준: A=응당일 전날(기본), B=응당일")
     parser.add_argument("--contract-id", help="계약 ID (개정 계약서를 기존 계약에 연결할 때). 기본: 파일 이름")
@@ -143,32 +146,51 @@ def main():
 
     today = date.fromisoformat(args.today) if args.today else date.today()
     start_input = date.fromisoformat(args.start_date) if args.start_date else None
-    result = validate_renewal(extraction, text, today=today,
-                              start_date_input=start_input, convention=args.convention)
+    notice_input = args.notice
+
+    def run_validation():
+        return validate_renewal(extraction, text, today=today, start_date_input=start_input,
+                                convention=args.convention, notice_input=notice_input)
+
+    result = run_validation()
     show_review(extraction, result)
 
-    # 기산일이 계약서에 없으면 담당자에게 입력받아 다시 검증한다 (AI 값은 그대로 두고 사람 입력을 추가)
-    human_inputs = None
+    # 계약서에 없는 값은 담당자에게 입력받아 다시 검증한다 (AI 값은 그대로 두고 사람 입력을 추가)
     reviewer = args.reviewer.strip()
     if result["status"] == "NEEDS_INPUT" and not args.decision:
-        answer = input("\n기산일을 입력하세요 (YYYY-MM-DD, 엔터=보류): ").strip()
-        if answer:
-            try:
-                start_input = date.fromisoformat(answer)
-            except ValueError:
-                print("날짜 형식이 아닙니다. 보류합니다.")
-            else:
-                result = validate_renewal(extraction, text, today=today,
-                                          start_date_input=start_input, convention=args.convention)
-                show_review(extraction, result)
+        changed = False
+        if "term_start_date" in result["needs"]:
+            answer = input("\n기산일을 입력하세요 (YYYY-MM-DD, 엔터=보류): ").strip()
+            if answer:
+                try:
+                    start_input = date.fromisoformat(answer)
+                    changed = True
+                except ValueError:
+                    print("날짜 형식이 아닙니다.")
+        if "notice_period" in result["needs"]:
+            answer = input('\n통지기간을 원문 단위 그대로 입력하세요 (예: "6 weeks", "3 months", 엔터=보류): ').strip()
+            if answer:
+                if parse_notice_period(answer) is None:
+                    print("형식이 올바르지 않습니다 (숫자 + days/weeks/months).")
+                else:
+                    notice_input = answer
+                    changed = True
+        if changed:
+            result = run_validation()
+            show_review(extraction, result)
 
+    human_inputs = {}
     if start_input is not None:
-        # 누가 기산일을 넣었는지는 감사 추적에서 중요하므로 입력 시점에 이름을 받는다
+        human_inputs["term_start_date"] = start_input.isoformat()
+        human_inputs["convention"] = args.convention
+    if notice_input:
+        human_inputs["notice_period"] = parse_notice_period(notice_input) or notice_input
+    if human_inputs:
+        # 누가 값을 넣었는지는 감사 추적에서 중요하므로 입력 시점에 이름을 받는다
         while not reviewer:
-            reviewer = input("기산일을 입력한 담당자 이름: ").strip()
-        human_inputs = {"term_start_date": start_input.isoformat(),
-                        "convention": args.convention,
-                        "entered_by": reviewer}
+            reviewer = input("값을 입력한 담당자 이름: ").strip()
+        human_inputs["entered_by"] = reviewer
+    human_inputs = human_inputs or None
 
     contract_id = args.contract_id or task_store.default_contract_id(pdf_path.name)
     print(f"\n계약 ID: {contract_id}")
@@ -189,7 +211,9 @@ def main():
         print("통지 업무 대상이 아니므로 종료합니다.")
         return
     if result["status"] == "NEEDS_INPUT":
-        print("기산일이 입력되지 않아 보류합니다. --start-date 로 다시 실행하세요.")
+        hints = {"term_start_date": "--start-date YYYY-MM-DD", "notice_period": '--notice "6 weeks"'}
+        print("입력이 필요한 값이 없어 보류합니다. 다음 옵션으로 다시 실행하세요: "
+              + ", ".join(hints[n] for n in result["needs"]))
         return
 
     # 결정 받기

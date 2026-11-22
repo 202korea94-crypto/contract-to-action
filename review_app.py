@@ -26,7 +26,7 @@ import os
 import streamlit as st
 
 from renewal_extract import read_pdf, extract_renewal, save_extraction, DEFAULT_PROMPT
-from renewal_rules import validate_renewal, as_list, CONVENTIONS, DEFAULT_CONVENTION
+from renewal_rules import validate_renewal, as_list, notice_label, CONVENTIONS, DEFAULT_CONVENTION, NOTICE_UNITS, NOTICE_UNIT_LABEL
 from prompts import RENEWAL_PROMPTS
 import task_store
 
@@ -43,6 +43,7 @@ SCENARIOS = {
     "③ 기간형 — 기산일 입력이 필요한 계약": ("sample_term.pdf", "fixtures/sample_renewal_term.json", "sample_term"),
     "④ 조건 변경 — ①의 개정 계약서": ("sample_amended.pdf", "fixtures/sample_renewal_amended.json", "sample"),
     "⑤ 누락 방지 — AI가 자동갱신을 놓친 경우": ("sample.pdf", "fixtures/sample_renewal_missed.json", "sample"),
+    "⑥ 통지기간 입력 — 주 단위 통지기간": ("sample_weeks.pdf", "fixtures/sample_renewal_weeks.json", "sample_weeks"),
 }
 
 STATUS_VIEW = {
@@ -62,14 +63,15 @@ def open_db():
         st.stop()
 
 
-def revalidate(review, start_date=None):
-    """기산일·기준이 바뀌면 같은 AI 추출값으로 다시 검증한다 (API 재호출 없음)."""
+def revalidate(review, start_date=None, notice=None):
+    """기산일·통지기간·기준이 바뀌면 같은 AI 추출값으로 다시 검증한다 (API 재호출 없음)."""
     convention = st.session_state.get("convention", DEFAULT_CONVENTION)
     review["start_date"] = start_date
+    review["notice"] = notice
     review["convention"] = convention
     review["result"] = validate_renewal(
         review["extraction"], review["text"], today=date.today(),
-        start_date_input=start_date, convention=convention,
+        start_date_input=start_date, convention=convention, notice_input=notice,
     )
 
 
@@ -106,7 +108,7 @@ def show_values(review):
     ext, res = review["extraction"], review["result"]
     c1, c2, c3 = st.columns(3)
     c1.metric("만료일", res["expiration_date"] or "확정 안 됨")
-    c2.metric("통지일수", f"{res['notice_days']}일" if res["notice_days"] else "확인 안 됨")
+    c2.metric("통지기간", notice_label(res.get("notice_period")))
     c3.metric("통지기한 (Python 계산)", res["notice_deadline"] or "-")
 
     rows = [
@@ -117,6 +119,7 @@ def show_values(review):
         ("기산일 (AI)", ext.get("term_start_date")),
         ("통지일수 (AI)", ext.get("notice_days")),
         ("만료일 확정 경로", res.get("expiration_source")),
+        ("통지기간 출처", res.get("notice_source")),
         ("기간 계산 기준", res.get("term_convention")),
     ]
     st.dataframe([{"항목": k, "값": "-" if v in (None, "") else str(v)} for k, v in rows],
@@ -151,11 +154,16 @@ def show_condition_change(conn, review):
 
 def decide(conn, review, decision, reviewer, comment):
     """검토 등록과 결정을 함께 처리한다. 통제 규칙은 task_store 가 판단한다."""
-    human_inputs = None
+    # 담당자가 넣은 값은 AI 추출값과 따로, 입력자 이름과 함께 저장한다 (감사 추적)
+    human_inputs = {}
     if review.get("start_date"):
-        human_inputs = {"term_start_date": review["start_date"].isoformat(),
-                        "convention": st.session_state.get("convention", DEFAULT_CONVENTION),
-                        "entered_by": reviewer}
+        human_inputs["term_start_date"] = review["start_date"].isoformat()
+        human_inputs["convention"] = st.session_state.get("convention", DEFAULT_CONVENTION)
+    if review.get("notice"):
+        human_inputs["notice_period"] = review["notice"]
+    if human_inputs:
+        human_inputs["entered_by"] = reviewer
+    human_inputs = human_inputs or None
 
     review_id = task_store.create_review(
         conn, review["document"], review["sha"], review["extraction"], review["result"],
@@ -210,7 +218,7 @@ def review_tab(conn, reviewer):
 
     # 사이드바에서 기간 계산 기준을 바꾸면 같은 추출값으로 다시 계산 (API 재호출 없음)
     if review.get("convention") != st.session_state.get("convention", DEFAULT_CONVENTION):
-        revalidate(review, review.get("start_date"))
+        revalidate(review, review.get("start_date"), review.get("notice"))
 
     st.divider()
     st.subheader(f"검토: {review['document']}  ·  계약 ID `{review['contract_id']}`")
@@ -233,13 +241,27 @@ def review_tab(conn, reviewer):
     show_values(review)
     show_evidence(review["extraction"])
 
-    # 기산일 입력 (담당자 보완 입력)
-    if res["status"] == "NEEDS_INPUT" or review.get("start_date"):
+    # 담당자 보완 입력 — 필요한 값만 보여준다 (기산일, 통지기간)
+    needs = res.get("needs") or []
+    if "term_start_date" in needs or review.get("start_date"):
         st.markdown("#### 기산일 입력")
         start = st.date_input("계약서에 날짜가 없는 기산일", value=review.get("start_date") or date.today(),
                               key="start_date")
         if st.button("기산일 반영해 다시 검증", key="apply_start"):
-            revalidate(review, start)
+            revalidate(review, start, review.get("notice"))
+            st.rerun()
+
+    if "notice_period" in needs or review.get("notice"):
+        st.markdown("#### 통지기간 입력")
+        st.caption("자동갱신·통지 근거 문장을 보고 원문 단위 그대로 입력하세요. 일수로 바꾸지 않아도 됩니다.")
+        old = review.get("notice") or {"value": 60, "unit": "days"}
+        units = list(NOTICE_UNITS)
+        n1, n2 = st.columns(2)
+        value = n1.number_input("숫자", min_value=1, max_value=365, step=1, value=old["value"], key="notice_value")
+        unit = n2.selectbox("단위", units, index=units.index(old["unit"]),
+                            format_func=lambda u: NOTICE_UNIT_LABEL[u], key="notice_unit")
+        if st.button("통지기간 반영해 다시 검증", key="apply_notice"):
+            revalidate(review, review.get("start_date"), {"value": int(value), "unit": unit})
             st.rerun()
 
     show_condition_change(conn, review)

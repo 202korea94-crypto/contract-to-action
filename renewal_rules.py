@@ -10,8 +10,9 @@ renewal_rules.py — 자동갱신 통지기한 계산과 검증 규칙 [PY 전�
   NOT_APPLICABLE : 자동갱신 조항이 없음 → 통지 업무 대상 아님
                    (단, 원문에 자동갱신 표현이 보이면 BLOCKED 로 올린다 — v4 업무 누락 방지)
   BLOCKED        : 검증 실패 → 승인 불가, 사람이 원문을 직접 확인해야 함
-  NEEDS_INPUT    : 값은 맞지만 기산일(계약 시작일)이 계약서에 날짜로 없음
-                   → 담당자가 기산일을 입력하면 다시 검증한다
+  NEEDS_INPUT    : 근거는 맞지만 담당자 입력이 필요한 값이 있음 → 입력하면 다시 검증한다
+                   - 기산일(계약 시작일)이 계약서에 날짜로 없음
+                   - 통지기간이 일(day) 단위가 아니거나(주·월) AI가 확정하지 못함 (v5)
   READY          : 검증 통과 → 담당자 승인 대기로 보낼 수 있음
 
 만료일을 정하는 세 가지 경로 (expiration_source)
@@ -22,6 +23,7 @@ renewal_rules.py — 자동갱신 통지기한 계산과 검증 규칙 [PY 전�
 판단 기준의 가정 (포트폴리오에서 반드시 함께 설명할 것):
   가정 1. 통지기한의 N일은 달력일(calendar day)로 본다.
   가정 2. 통지기한 = 만료일 − N일. 통지 '도달' 기준인지 '발송' 기준인지는 경고로 남긴다.
+          주 단위는 7일로, 월 단위는 달력상 같은 날로 거슬러 센다 (그 날이 없으면 그 달 말일).
   가정 3. 기한이 주말이어도 날짜를 옮기지 않는다. 경고만 표시.
   가정 4. 기간 계산 기준 (담당자 결정: 기본 A, B는 참고로 함께 표시)
           A. 응당일의 전날 : 2027-01-01부터 3년 → 2029-12-31
@@ -35,11 +37,13 @@ import re
 
 from common import verify_evidence, normalize_text
 
-RULES_VERSION = "v4"         # 평가 결과에 기록해 어떤 규칙으로 판정했는지 남긴다
+RULES_VERSION = "v5"         # 평가 결과에 기록해 어떤 규칙으로 판정했는지 남긴다
 
 MAX_NOTICE_DAYS = 365        # 이보다 큰 통지일수는 추출 오류로 의심
 MAX_TERM_YEARS = 50          # 이보다 긴 계약기간은 추출 오류로 의심
 TERM_UNITS = ("years", "months", "days")
+NOTICE_UNITS = {"days": 365, "weeks": 52, "months": 12}     # 담당자 입력 통지기간 단위와 최대값
+NOTICE_UNIT_LABEL = {"days": "일", "weeks": "주", "months": "개월"}
 CONVENTIONS = ("A", "B")
 DEFAULT_CONVENTION = "A"
 
@@ -233,6 +237,46 @@ def compute_notice_deadline(expiration, notice_days):
     return expiration - timedelta(days=notice_days)
 
 
+def parse_notice_period(value):
+    """담당자가 입력한 통지기간을 {"value": n, "unit": "days|weeks|months"} 로. 형식이 틀리면 None.
+    dict 또는 "6 weeks" 같은 문자열을 받는다 (터미널 입력용)."""
+    if isinstance(value, str):
+        parts = value.strip().lower().split()
+        if len(parts) != 2:
+            return None
+        value = {"value": parts[0], "unit": parts[1]}
+    if not isinstance(value, dict):
+        return None
+    unit = str(value.get("unit", "")).strip().lower()
+    if not unit.endswith("s"):
+        unit += "s"                       # "week" → "weeks"
+    number = value.get("value")
+    if isinstance(number, str) and number.strip().isdigit():
+        number = int(number)
+    if isinstance(number, bool) or not isinstance(number, int):
+        return None
+    if unit not in NOTICE_UNITS or not 1 <= number <= NOTICE_UNITS[unit]:
+        return None
+    return {"value": number, "unit": unit}
+
+
+def notice_label(period):
+    """{"value": 6, "unit": "weeks"} → "6주" (화면·업무 제목용)."""
+    if not period:
+        return "확인 안 됨"
+    return f"{period['value']}{NOTICE_UNIT_LABEL[period['unit']]}"
+
+
+def compute_period_deadline(expiration, period):
+    """통지기간 단위별 통지기한. 일·주는 달력일로 빼고, 월은 같은 날짜로 거슬러 센다."""
+    if period["unit"] == "days":
+        return compute_notice_deadline(expiration, period["value"])
+    if period["unit"] == "weeks":
+        return compute_notice_deadline(expiration, period["value"] * 7)
+    deadline, _ = add_months(expiration, -period["value"])     # 3/31 − 1개월 → 2/28(29)
+    return deadline
+
+
 def find_renewal_hints(source_text, max_hints=MAX_HINTS):
     """원문에서 자동갱신을 암시하는 표현을 찾아 앞뒤 문맥과 함께 돌려준다.
     AI를 다시 부르지 않는 단순 키워드 검사다 (비용 없음, 결과가 항상 같음)."""
@@ -264,13 +308,17 @@ def _result(status, errors, warnings, **values):
         "errors": errors,
         "warnings": warnings,
         "renewal_hints": [],      # v4: AI가 '자동갱신 아님'인데 원문에서 찾은 자동갱신 표현
+        "notice_period": None,    # v5: 통지기간 {"value", "unit"} — 주·월 단위도 표현
+        "notice_source": None,    # v5: "계약서 (AI 추출·검증)" 또는 "담당자 입력"
+        "needs": [],              # v5: NEEDS_INPUT 일 때 담당자가 넣어야 할 값 목록
     }
     base.update(values)
     return base
 
 
 def validate_renewal(extraction, source_text, today=None,
-                     start_date_input=None, convention=DEFAULT_CONVENTION):
+                     start_date_input=None, convention=DEFAULT_CONVENTION,
+                     notice_input=None):
     """LLM 추출 결과를 검증하고 판정 결과를 돌려준다.
 
     extraction 예 (r2 형식, r1 형식의 str 근거도 허용):
@@ -288,6 +336,8 @@ def validate_renewal(extraction, source_text, today=None,
 
     start_date_input: 담당자가 입력한 기산일 (date). 계약서에 기산일이 없을 때 사용.
     convention: 기간 계산 기준 "A"(기본) 또는 "B".
+    notice_input: 담당자가 입력한 통지기간 {"value": 6, "unit": "weeks"}.
+                  AI가 통지일수를 null 로 낸 경우(주·월 단위, 또는 확정 못함)에만 쓴다.
     """
     today = today or date.today()
     errors, warnings = [], []
@@ -328,16 +378,41 @@ def validate_renewal(extraction, source_text, today=None,
     check_evidence(exp_ev, "만료일·계약기간", required=True)
     check_evidence(start_ev, "기산일", required=False)
 
-    # (3) 통지일수: 형식 + 근거 문장과 교차 확인
-    notice_days = parse_notice_days(extraction.get("notice_days"))
-    if notice_days is None:
-        errors.append(f"통지일수가 없거나 1~{MAX_NOTICE_DAYS} 범위의 정수가 아닙니다.")
-    elif ren_ev and not number_mentioned(notice_days, ren_ev):
-        errors.append(f"통지일수({notice_days}일)가 자동갱신 근거 문장에서 확인되지 않습니다.")
+    # (3) 통지기간
+    needs = []                    # 담당자가 입력해야 할 값
+    period, notice_source = None, None
+    raw_days = extraction.get("notice_days")
+    if raw_days is None:
+        # (3-a) AI가 null: 프롬프트상 "주·월 단위이거나 통지기간을 확정 못함"이라는 뜻.
+        #       AI에게 환산을 시키지 않고, 근거 문장을 본 담당자가 단위째 입력한다.
+        if notice_input is not None:
+            period = parse_notice_period(notice_input)
+            if period is None:
+                errors.append(f"입력한 통지기간({notice_input!r})의 형식이 올바르지 않습니다 "
+                              f"(1~365일, 1~52주, 1~12개월).")
+            else:
+                notice_source = "담당자 입력"
+                if ren_ev and not number_mentioned(period["value"], ren_ev):
+                    # 오타 방지용 경고 — 담당자 판단을 막지는 않는다
+                    warnings.append(f"입력한 통지기간의 숫자({period['value']})가 자동갱신 근거 문장에 보이지 않습니다. "
+                                    "원문의 통지 조항을 다시 확인하세요.")
+        else:
+            needs.append("notice_period")
+            warnings.append("통지기간이 일(day) 단위로 확정되지 않았습니다 (주·월 단위이거나 통지 조항 없음). "
+                            "근거 문장을 보고 담당자가 통지기간을 입력해야 합니다. "
+                            "통지 조항이 없다면 반려하세요.")
+    else:
+        # (3-b) AI가 숫자를 냄: 형식 + 근거 문장과 교차 확인 (틀리면 AI 오류로 보고 BLOCKED)
+        notice_days = parse_notice_days(raw_days)
+        if notice_days is None:
+            errors.append(f"통지일수가 1~{MAX_NOTICE_DAYS} 범위의 정수가 아닙니다 (값: {raw_days!r}).")
+        elif ren_ev and not number_mentioned(notice_days, ren_ev):
+            errors.append(f"통지일수({notice_days}일)가 자동갱신 근거 문장에서 확인되지 않습니다.")
+        else:
+            period, notice_source = {"value": notice_days, "unit": "days"}, "계약서 (AI 추출·검증)"
 
     # (4) 만료일 결정 — 세 가지 경로 중 하나
     expiration, source = None, None
-    needs_input = False
     explicit = extraction.get("expiration_date")
     term = parse_term_length(extraction.get("term_length"))
 
@@ -372,7 +447,7 @@ def validate_renewal(extraction, source_text, today=None,
             start, source = start_from_contract, "계산 (기산일 계약서 명시)"
         else:
             start = None
-            needs_input = True
+            needs.append("term_start_date")
             label = extraction.get("term_start_text") or "계약 시작일"
             warnings.append(f"계약기간은 '{term['value']} {term['unit']}'이지만 기산일('{label}')이 "
                             "계약서에 날짜로 없습니다. 담당자가 기산일을 입력해야 합니다.")
@@ -382,8 +457,8 @@ def validate_renewal(extraction, source_text, today=None,
             other = "B" if convention == "A" else "A"
             other_exp = compute_term_end(start, term, other)
             other_text = f"{other} 기준이면 만료일 {other_exp}"
-            if notice_days:
-                other_text += f", 통지기한 {compute_notice_deadline(other_exp, notice_days)}"
+            if period:
+                other_text += f", 통지기한 {compute_period_deadline(other_exp, period)}"
             warnings.append(f"만료일은 기산일 {start} + {term['value']} {term['unit']}를 "
                             f"기준 {convention}({'응당일 전날' if convention == 'A' else '응당일'})로 계산했습니다. "
                             f"({other_text})")
@@ -392,8 +467,8 @@ def validate_renewal(extraction, source_text, today=None,
 
     # (5) 통지기한 계산
     deadline = None
-    if expiration and notice_days:
-        deadline = compute_notice_deadline(expiration, notice_days)
+    if expiration and period:
+        deadline = compute_period_deadline(expiration, period)
         if deadline < today:
             warnings.append(f"통지기한({deadline})이 이미 지났습니다. "
                             "자동갱신 이후의 현재 계약기간 기준으로 다시 확인하세요.")
@@ -404,7 +479,7 @@ def validate_renewal(extraction, source_text, today=None,
 
     if errors:
         status = "BLOCKED"
-    elif needs_input:
+    elif needs:
         status = "NEEDS_INPUT"
     else:
         status = "READY"
@@ -414,6 +489,9 @@ def validate_renewal(extraction, source_text, today=None,
         expiration_date=expiration.isoformat() if expiration else None,
         expiration_source=source,
         term_convention=convention if source and source.startswith("계산") else None,
-        notice_days=notice_days,
+        notice_days=period["value"] if period and period["unit"] == "days" else None,
         notice_deadline=deadline.isoformat() if deadline else None,
+        notice_period=period,
+        notice_source=notice_source,
+        needs=needs,
     )

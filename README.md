@@ -30,7 +30,7 @@ flowchart LR
     A[계약서 PDF] --> B["[LLM] 추출<br/>자동갱신 여부·만료일/계약기간<br/>통지일수·근거 문장"]
     B --> C["[Python] 검증<br/>근거 문장 원문 대조<br/>값-근거 교차 확인<br/>통지기한 계산"]
     C -->|READY| E["[사람] 승인 / 반려"]
-    C -->|NEEDS_INPUT| D["[사람] 기산일 입력"] --> C
+    C -->|NEEDS_INPUT| D["[사람] 기산일·통지기간 입력"] --> C
     C -->|BLOCKED| F["[사람] 원문 확인 → 반려"]
     C -->|"NOT_APPLICABLE<br/>(원문에 자동갱신 표현이 없을 때만)"| G[업무 없음]
     E -->|승인| H["[DB] 통지 업무 생성<br/>조건 변경 시 기존 업무 대체<br/>모든 단계 이력 기록"]
@@ -39,7 +39,7 @@ flowchart LR
 | 판정 | 의미 | 담당자가 할 일 |
 |---|---|---|
 | **READY** | 값과 근거가 모두 검증됨 | 근거 확인 후 승인 또는 반려 |
-| **NEEDS_INPUT** | 값은 맞지만 기산일이 계약서에 날짜로 없음 | 기산일만 입력 → 재검증 |
+| **NEEDS_INPUT** | 근거는 맞지만 기산일이 계약서에 날짜로 없거나, 통지기간이 주·월 단위 | 필요한 값만 입력 → 재검증 |
 | **BLOCKED** | 근거 불일치·값 오류, 또는 AI는 "자동갱신 아님"인데 원문에 자동갱신 표현이 있음 | 원문 확인 후 반려 (승인 불가) |
 | **NOT_APPLICABLE** | 자동갱신 조항 없음 (원문 키워드 검사도 통과) | 없음 |
 
@@ -127,7 +127,7 @@ CUAD 정답은 이 시스템과 개념이 정확히 같지 않고(예: "연장 �
 ![업무 목록: 대체된 업무](docs/images/04_tasks.png)
 -->
 
-시연 시나리오 5개는 API 비용 없이 실행됩니다.
+시연 시나리오 6개는 API 비용 없이 실행됩니다.
 
 | 시나리오 | 보여주는 것 |
 |---|---|
@@ -136,6 +136,7 @@ CUAD 정답은 이 시스템과 개념이 정확히 같지 않고(예: "연장 �
 | ③ 기간형 | "효력 발생일부터 3년" → 기산일 입력 → 만료일·통지기한 계산 (기준 A/B 전환) |
 | ④ 조건 변경 | ①의 개정 계약서 → 변경 감지 → 승인 시 기존 업무 대체, 반려 시 유지 |
 | ⑤ 누락 방지 | AI가 "자동갱신 아님"으로 잘못 판단 → 원문의 자동갱신 표현을 찾아 사람 확인으로 올림 |
+| ⑥ 통지기간 입력 | "6주 전 통지" 계약 → 담당자가 6주를 입력 → 통지기한 계산 → 승인 |
 
 ## 7. 실행 방법
 
@@ -171,13 +172,13 @@ python renewal_evaluate.py --set dev --prompt r2 --revalidate   # 규칙만 바�
 | | `renewal_workflow.py` | 터미널용 실행 흐름 |
 | **공통** | `common.py` | 원문 대조·채점 기준, 평가셋/개발셋 분리 |
 | | `prompts.py` | 프롬프트 버전 보관 (만료 조항 p1·p2, 자동갱신 r1·r2) |
-| **테스트** | `test_renewal.py`, `test_review_app.py` | 규칙·통제·조건 변경·화면 자동 테스트 108개 |
+| **테스트** | `test_renewal.py`, `test_review_app.py` | 규칙·통제·조건 변경·화면 자동 테스트 129개 |
 | **성능 측정** | `renewal_evaluate.py` | 자동갱신 추출·검증 성능 (CUAD) |
 | | `batch_evaluate.py`, `prompt_experiment.py`, `error_analysis.py`, `rescore_results.py` | 만료 조항 추출 실험 |
 | **이전 단계** | `app.py`, `multi_clause.py`, `report_generator.py` | 7개 핵심 조항 요약 앱 (초기 버전) |
 | | `retrieval_experiment.py`, `extraction_experiment.py`, `sample_check.py` | 검색·추출 방식 실험 |
 | **준비** | `prepare_cuad.py`, `api_connection_test.py` | 데이터 다운로드, API 연결 확인 |
-| **시연 자료** | `sample.pdf`, `sample_term.pdf`, `sample_amended.pdf`, `fixtures/` | 가상 계약서와 시나리오별 추출 결과 |
+| **시연 자료** | `sample.pdf`, `sample_term.pdf`, `sample_amended.pdf`, `sample_weeks.pdf`, `fixtures/` | 가상 계약서와 시나리오별 추출 결과 |
 | **문서** | `docs/EXPERIMENT_LOG.md` | 실험 기록 (데이터 분리, 결과, 오류 검토) |
 | | `docs/PROJECT_STRUCTURE.txt` | 파일별 상세 구조도 |
 
@@ -187,10 +188,9 @@ python renewal_evaluate.py --set dev --prompt r2 --revalidate   # 규칙만 바�
 - 원문 대조는 문자열 존재 여부를 확인할 뿐, 조항의 법률·회계적 해석이 맞다는 뜻은 아닙니다.
 - 측정 표본이 작고(평가셋 50건), 50,000자 이하 계약서만 사용했습니다.
 - 누락 방지 장치는 키워드 검사라서 "합의하면 연장" 같은 선택적 갱신이나 특이한 표현은 놓칠 수 있습니다. 또 평가셋에서 발견한 문제를 고친 것이라, 효과는 새 데이터로 다시 확인해야 합니다.
-- 통지기간이 주·월 단위이거나 없는 경우는 사람 확인으로 보냅니다(평가셋 BLOCKED 13건 중 8건).
+- 통지기간이 주·월 단위이면 담당자가 입력합니다(규칙 v5). 숫자는 근거 문장과 대조해 오타만 경고하고, 최종 판단은 담당자가 합니다.
 
 **다음 단계 (새 데이터로 효과 확인 필요)**
-- 통지기간 담당자 입력: 주·월 단위 통지기간을 기산일처럼 담당자가 입력
 - 지급·검수 조건 등 다른 조항으로 확장, 회계 검토 항목과 연결
 
 ## 기술 스택

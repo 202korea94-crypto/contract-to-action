@@ -159,8 +159,10 @@ def test_bad_date_format_is_blocked(bad):
     assert validate_renewal(ok_extraction(expiration_date=bad), SOURCE, today=TODAY)["status"] == "BLOCKED"
 
 
-@pytest.mark.parametrize("bad", [None, 0, -10, 999, "abc", True])
+@pytest.mark.parametrize("bad", [0, -10, 999, "abc", True, ""])
 def test_bad_notice_days_is_blocked(bad):
+    # AI가 숫자(처럼 보이는 값)를 냈는데 틀린 경우 → AI 오류로 보고 BLOCKED
+    # (None 은 v5부터 '담당자 입력 필요' → 아래 통지기간 입력 테스트 참고)
     assert validate_renewal(ok_extraction(notice_days=bad), SOURCE, today=TODAY)["status"] == "BLOCKED"
 
 
@@ -672,3 +674,108 @@ def test_old_schema_db_is_refused(tmp_path):
     c.commit(); c.close()
     with pytest.raises(RuntimeError, match="DB 구조가 바뀌었습니다"):
         task_store.connect(old)
+
+
+# ===== 9. 규칙 v5: 통지기간 담당자 입력 =====
+# 원문이 주·월 단위인 계약 (가상 문장)
+SOURCE_WEEKS = (
+    "The term of this Agreement shall end on December 31, 2028. "
+    "This Agreement shall automatically renew for successive one-year terms unless either party "
+    "gives written notice of non-renewal at least six (6) weeks before the end of the then-current term."
+)
+WEEKS_EXP_EV = "The term of this Agreement shall end on December 31, 2028."
+WEEKS_REN_EV = ("This Agreement shall automatically renew for successive one-year terms unless either party "
+                "gives written notice of non-renewal at least six (6) weeks before the end of the then-current term.")
+
+
+def weeks_extraction(**changes):
+    data = {"auto_renewal": True, "expiration_date": "2028-12-31", "notice_days": None,
+            "expiration_evidence": [WEEKS_EXP_EV], "renewal_evidence": [WEEKS_REN_EV]}
+    data.update(changes)
+    return data
+
+
+def test_null_notice_needs_input_not_blocked():
+    # AI가 프롬프트대로 주 단위를 환산하지 않고 null → 예전엔 BLOCKED, 이제 담당자 입력 대기
+    result = validate_renewal(weeks_extraction(), SOURCE_WEEKS, today=TODAY)
+    assert result["status"] == "NEEDS_INPUT"
+    assert result["needs"] == ["notice_period"]
+    assert result["notice_deadline"] is None
+
+
+def test_notice_input_in_weeks_makes_ready():
+    result = validate_renewal(weeks_extraction(), SOURCE_WEEKS, today=TODAY,
+                              notice_input={"value": 6, "unit": "weeks"})
+    assert result["status"] == "READY"
+    assert result["notice_deadline"] == "2028-11-19"           # 2028-12-31 − 42일
+    assert result["notice_period"] == {"value": 6, "unit": "weeks"}
+    assert result["notice_source"] == "담당자 입력"
+    assert result["notice_days"] is None                      # 일 단위가 아니므로 비움
+
+
+@pytest.mark.parametrize("expiration, months, expected", [
+    ("2028-12-31", 3, "2028-09-30"),     # 9월에는 31일이 없음 → 말일
+    ("2029-05-31", 3, "2029-02-28"),     # 2월 말일
+    ("2028-06-30", 1, "2028-05-30"),
+])
+def test_notice_input_in_months_counts_calendar_months(expiration, months, expected):
+    from renewal_rules import compute_period_deadline
+    assert compute_period_deadline(date.fromisoformat(expiration),
+                                   {"value": months, "unit": "months"}).isoformat() == expected
+
+
+@pytest.mark.parametrize("bad", [{"value": 0, "unit": "days"}, {"value": 13, "unit": "months"},
+                                 {"value": 6, "unit": "fortnights"}, "six weeks", {"value": True, "unit": "days"}])
+def test_bad_notice_input_is_blocked(bad):
+    result = validate_renewal(weeks_extraction(), SOURCE_WEEKS, today=TODAY, notice_input=bad)
+    assert result["status"] == "BLOCKED"
+
+
+def test_notice_input_number_not_in_evidence_warns():
+    # 오타 방지: 원문은 6주인데 8주를 넣으면 경고 (판단은 담당자에게 맡김)
+    result = validate_renewal(weeks_extraction(), SOURCE_WEEKS, today=TODAY,
+                              notice_input={"value": 8, "unit": "weeks"})
+    assert result["status"] == "READY"
+    assert any("숫자(8)" in w for w in result["warnings"])
+
+
+def test_notice_input_cannot_override_wrong_ai_number():
+    # AI가 42일로 환산한 경우(근거에 42 없음)는 AI 오류로 남긴다 — 사람 입력으로 덮어 통과시키지 않음
+    result = validate_renewal(weeks_extraction(notice_days=42), SOURCE_WEEKS, today=TODAY,
+                              notice_input={"value": 6, "unit": "weeks"})
+    assert result["status"] == "BLOCKED"
+
+
+def test_start_date_and_notice_both_needed():
+    ext = term_extraction(notice_days=None)
+    result = validate_renewal(ext, SOURCE_TERM, today=TODAY)
+    assert result["status"] == "NEEDS_INPUT"
+    assert set(result["needs"]) == {"term_start_date", "notice_period"}
+    result = validate_renewal(ext, SOURCE_TERM, today=TODAY, start_date_input=date(2027, 1, 1),
+                              notice_input={"value": 90, "unit": "days"})
+    assert result["status"] == "READY"
+    assert result["notice_deadline"] == "2029-10-02"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("6 weeks", {"value": 6, "unit": "weeks"}),
+    ("3 Month", {"value": 3, "unit": "months"}),
+    ({"value": "45", "unit": "days"}, {"value": 45, "unit": "days"}),
+    ("6", None), ("", None), (None, None),
+])
+def test_parse_notice_period(text, expected):
+    from renewal_rules import parse_notice_period
+    assert parse_notice_period(text) == expected
+
+
+def test_task_title_shows_weeks_and_human_input(conn):
+    ext = weeks_extraction()
+    result = validate_renewal(ext, SOURCE_WEEKS, today=TODAY, notice_input={"value": 6, "unit": "weeks"})
+    rid = task_store.create_review(conn, "weeks.pdf", "sha-weeks", ext, result,
+                                   {"notice_period": {"value": 6, "unit": "weeks"}, "entered_by": "홍길동"})
+    task_store.decide(conn, rid, "APPROVED", "홍길동")
+    task = task_store.list_tasks(conn)[0]
+    assert task["due_date"] == "2028-11-19"
+    assert "통지 6주 전" in task["title"] and "담당자 입력" in task["title"]
+    actions = [e["action"] for e in task_store.list_events(conn, rid)]
+    assert "HUMAN_INPUT" in actions
