@@ -3,3 +3,4 @@ python-dotenv
 pymupdf
 streamlit
 rank_bm25
+pytest

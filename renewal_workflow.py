@@ -4,7 +4,8 @@ renewal_workflow.py — 자동갱신 통지 업무 생성 흐름
 흐름
   [LLM]   계약서 PDF → 자동갱신 정보 추출 (renewal_extract.py)
           또는 --extraction 으로 준비된 JSON 사용 (시연·테스트용, API 비용 없음)
-  [PY]    renewal_rules.validate_renewal → READY / BLOCKED / NOT_APPLICABLE
+  [PY]    renewal_rules.validate_renewal → READY / NEEDS_INPUT / BLOCKED / NOT_APPLICABLE
+  [사람]  NEEDS_INPUT 이면 담당자가 기산일을 입력 → 다시 검증
   [DB]    검토 건 저장 (reviews)
   [사람]  담당자 승인 또는 반려 — BLOCKED 는 승인 불가
   [DB]    승인 시에만 통지 업무 생성 (tasks), 중복 생성 방지, 모든 단계 이력 기록 (events)
@@ -14,6 +15,8 @@ renewal_workflow.py — 자동갱신 통지 업무 생성 흐름
   python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json
   python renewal_workflow.py --extraction fixtures/sample_renewal_tampered.json
   python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json --decision approve --reviewer 홍길동
+  python renewal_workflow.py --extraction fixtures/sample_renewal_term.json --start-date 2027-01-01
+  python renewal_workflow.py ... --convention B        ← 기간 계산 기준 B(응당일)로 계산
 """
 
 from datetime import date
@@ -22,7 +25,7 @@ import argparse
 import json
 
 from renewal_extract import read_pdf, extract_renewal, save_extraction, DEFAULT_PROMPT
-from renewal_rules import validate_renewal
+from renewal_rules import validate_renewal, as_list, CONVENTIONS, DEFAULT_CONVENTION
 import task_store
 
 folder = Path(__file__).parent
@@ -35,10 +38,22 @@ def show_review(extraction, result):
     print(f"추출 출처     : {source}")
     print(f"자동갱신       : {extraction.get('auto_renewal')}")
     print(f"만료일 (AI)    : {extraction.get('expiration_date')}")
+    term = extraction.get("term_length")
+    if term:
+        print(f"계약기간 (AI)  : {term.get('value')} {term.get('unit')}  "
+              f"기산 기준: {extraction.get('term_start_text') or '-'}  "
+              f"기산일: {extraction.get('term_start_date') or '계약서에 없음'}")
     print(f"통지일수 (AI)  : {extraction.get('notice_days')}")
+    print(f"만료일 (확정)  : {result['expiration_date']}  ← {result.get('expiration_source') or '-'}")
     print(f"통지기한 (계산): {result['notice_deadline']}   ← Python 계산값")
-    print(f"\n[만료일 근거]\n  {extraction.get('expiration_evidence')}")
-    print(f"[자동갱신 근거]\n  {extraction.get('renewal_evidence')}")
+    for label, field in (("만료일·계약기간 근거", "expiration_evidence"),
+                         ("자동갱신 근거", "renewal_evidence"),
+                         ("기산일 근거", "start_evidence")):
+        sentences = as_list(extraction.get(field))
+        if sentences:
+            print(f"\n[{label}]")
+            for i, sentence in enumerate(sentences, 1):
+                print(f"  {i}. {sentence}")
     print(f"\n검증 상태: {result['status']}")
     for e in result["errors"]:
         print(f"  ✗ {e}")
@@ -80,6 +95,9 @@ def main():
     parser.add_argument("--reviewer", default="", help="결정한 담당자 이름")
     parser.add_argument("--comment", default="")
     parser.add_argument("--today", help="기준일 YYYY-MM-DD (기한 경과 시연용, 기본: 오늘)")
+    parser.add_argument("--start-date", help="기산일 YYYY-MM-DD (계약서에 날짜가 없을 때 담당자 입력)")
+    parser.add_argument("--convention", choices=CONVENTIONS, default=DEFAULT_CONVENTION,
+                        help="기간 계산 기준: A=응당일 전날(기본), B=응당일")
     args = parser.parse_args()
 
     pdf_path = Path(args.pdf)
@@ -101,17 +119,45 @@ def main():
         print(f"추출 결과 저장: {saved}")
 
     today = date.fromisoformat(args.today) if args.today else date.today()
-    result = validate_renewal(extraction, text, today=today)
+    start_input = date.fromisoformat(args.start_date) if args.start_date else None
+    result = validate_renewal(extraction, text, today=today,
+                              start_date_input=start_input, convention=args.convention)
     show_review(extraction, result)
+
+    # 기산일이 계약서에 없으면 담당자에게 입력받아 다시 검증한다 (AI 값은 그대로 두고 사람 입력을 추가)
+    human_inputs = None
+    reviewer = args.reviewer.strip()
+    if result["status"] == "NEEDS_INPUT" and not args.decision:
+        answer = input("\n기산일을 입력하세요 (YYYY-MM-DD, 엔터=보류): ").strip()
+        if answer:
+            try:
+                start_input = date.fromisoformat(answer)
+            except ValueError:
+                print("날짜 형식이 아닙니다. 보류합니다.")
+            else:
+                result = validate_renewal(extraction, text, today=today,
+                                          start_date_input=start_input, convention=args.convention)
+                show_review(extraction, result)
+
+    if start_input is not None:
+        # 누가 기산일을 넣었는지는 감사 추적에서 중요하므로 입력 시점에 이름을 받는다
+        while not reviewer:
+            reviewer = input("기산일을 입력한 담당자 이름: ").strip()
+        human_inputs = {"term_start_date": start_input.isoformat(),
+                        "convention": args.convention,
+                        "entered_by": reviewer}
 
     conn = task_store.connect(args.db)
     show_tasks(conn, "결정 전")
 
-    review_id = task_store.create_review(conn, pdf_path.name, sha, extraction, result)
+    review_id = task_store.create_review(conn, pdf_path.name, sha, extraction, result, human_inputs)
     print(f"\n검토 건 #{review_id} 등록")
 
     if result["status"] == "NOT_APPLICABLE":
         print("통지 업무 대상이 아니므로 종료합니다.")
+        return
+    if result["status"] == "NEEDS_INPUT":
+        print("기산일이 입력되지 않아 보류합니다. --start-date 로 다시 실행하세요.")
         return
 
     # 결정 받기
@@ -124,7 +170,8 @@ def main():
         print("보류: 검토 건은 대기 상태로 남습니다.")
         return
 
-    reviewer = args.reviewer or input("담당자 이름: ").strip()
+    while not reviewer:
+        reviewer = input("담당자 이름: ").strip()
 
     try:
         outcome = task_store.decide(conn, review_id, decision, reviewer, args.comment)

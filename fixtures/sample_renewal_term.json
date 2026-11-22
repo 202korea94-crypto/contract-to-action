@@ -1,0 +1,20 @@
+{
+  "_note": "기간형 시나리오: sample_term.pdf(가상 계약서)에서 AI가 올바르게 추출했다고 가정한 결과. 만료일이 날짜가 아니라 '효력 발생일부터 3년'이고, 효력 발생일은 서명일이라 계약서에 날짜가 없음",
+  "auto_renewal": true,
+  "expiration_date": null,
+  "term_length": {
+    "value": 3,
+    "unit": "years"
+  },
+  "term_start_text": "the Effective Date",
+  "term_start_date": null,
+  "notice_days": 90,
+  "expiration_evidence": [
+    "The initial term of this Agreement shall be three (3) years from the Effective Date and shall automatically renew for successive one (1) year periods."
+  ],
+  "renewal_evidence": [
+    "The initial term of this Agreement shall be three (3) years from the Effective Date and shall automatically renew for successive one (1) year periods.",
+    "Either party may elect not to renew by giving written notice at least ninety (90) days prior to the end of the then-current term."
+  ],
+  "start_evidence": []
+}

@@ -31,8 +31,8 @@
   ├─ task_store.py              P1  ┤
   ├─ renewal_workflow.py        P1  ┤
   ├─ renewal_evaluate.py        P2  ┤ 자동갱신 추출·검증 성능 측정 (CUAD)
-  ├─ test_renewal.py            P1  ┘ 자동 테스트 48개 (pytest, API 비용 없음)
-  ├─ fixtures/                        시나리오 입력 (정상 / AI 오류)
+  ├─ test_renewal.py            P1  ┘ 자동 테스트 65개 (pytest, API 비용 없음)
+  ├─ fixtures/                        시나리오 입력 (날짜 명시 / AI 오류 / 기간형)
   ├─ extractions/                     AI 추출 결과 기록 (자동 생성, Git 제외)
   │
   ├─ batch_evaluate.py          P2  ┐ ② 성능 평가 (CUAD 30건)
@@ -47,7 +47,8 @@
   ├─ prepare_cuad.py            P4  ┐ ⑥ 준비·점검
   ├─ API_connet_test.py         P4  ┘
   │
-  ├─ sample.pdf                       교육용 가상 계약서 (2쪽)
+  ├─ sample.pdf                       교육용 가상 계약서 (2쪽, 만료일 날짜 명시)
+  ├─ sample_term.pdf                  교육용 가상 계약서 (1쪽, "효력 발생일부터 3년" 기간형)
   ├─ requirements.txt / .env.example / .gitignore
   │
   ├─ data/        CUAD_v1.json (Git 제외)
@@ -148,8 +149,10 @@
    계약서 PDF ─▶ renewal_extract.py ─▶ 추출 결과(JSON, _meta 포함)
                  [LLM] 값·근거 추출          │  (또는 fixtures/ 의 준비된 JSON)
                                              ▼
-                       renewal_rules.py ─▶ READY / BLOCKED / NOT_APPLICABLE
+                       renewal_rules.py ─▶ READY / NEEDS_INPUT / BLOCKED / NOT_APPLICABLE
                        [PY] 검증·기한 계산          │
+                                                    │ NEEDS_INPUT: 담당자가 기산일 입력 → 재검증
+                                                    ▼
                                                     ▼
                        renewal_workflow.py ─▶ 담당자 승인/반려 [사람]
                                                     │ (BLOCKED는 승인 불가)
@@ -157,7 +160,8 @@
                        task_store.py (SQLite) ─▶ reviews / decisions / tasks / events
 
  ■ renewal_extract.py  ................................... [AI 추출]
-   - 프롬프트 r1 (prompts.py): 자동갱신 여부, 만료일, 통지일수, 근거 문장 2개
+   - 프롬프트 r2 (기본, prompts.py): 자동갱신 여부, 만료일 또는 계약기간·기산 기준·기산일,
+     통지일수, 근거 문장 목록 (떨어진 문장은 따로)   ※ r1 은 비교용으로 보존
    - 설계: LLM은 원문에서 읽기만 한다. 날짜 계산·단위 변환(월→일)은 하지 않고 null
            → null 은 renewal_rules 가 BLOCKED 로 보내 사람이 확인
    - _meta: 모델, 프롬프트 버전, 시각, 문서 지문, 토큰 → 업무가 어떤 AI 결과에서 나왔는지 추적
@@ -165,6 +169,11 @@
 
  ■ renewal_rules.py  ..................................... [검증 규칙, LLM 없음]
    - 자동갱신 여부가 true/false 가 아니면(null 등) BLOCKED — "해당 없음"으로 넘기면 업무 누락
+   - 만료일 결정 3경로: ① 계약서에 날짜 명시 ② 기간 + 계약서의 기산일 ③ 기간 + 담당자 입력 기산일
+     기산일이 없으면 NEEDS_INPUT (값은 맞고 정보만 부족) → 담당자 입력 후 재검증
+   - 기간 계산 기준 (담당자 결정): A 응당일 전날(기본, 민법 제160조 방식) / B 응당일
+     계산 시 다른 기준의 날짜도 함께 표시. 응당일이 없으면(1/31+1개월) 그 달 말일
+   - 근거 문장: 목록의 문장마다 따로 원문 대조. 계약기간 길이(숫자·영어 단어+단위)도 교차 확인
    - 형식 확인: 만료일 YYYY-MM-DD, 통지일수 1~365 정수
    - 근거 확인: 두 근거 문장이 원문에 그대로 있는가 (verify_evidence)
    - 교차 확인: 만료일·통지일수가 근거 문장에 실제로 적혀 있는가
@@ -174,13 +183,19 @@
 
  ■ task_store.py  ........................................ [상태 저장, SQLite]
    통제 규칙 : ① READY만 승인 가능 ② 결정은 1회만 ③ 승인 시에만 업무 생성
-              ④ 같은 문서(SHA-256)·업무 종류·기한의 업무는 1건만 (UNIQUE 제약)
-   감사 추적 : 등록·승인·반려·차단·생성·중복 건너뜀을 events 테이블에 기록
+              ④ 같은 문서(SHA-256)·업무 종류·기한의 업무는 1건만
+              (코드 검사 + DB 트리거·UNIQUE 제약으로 이중 강제)
+   감사 추적 : 담당자 입력·등록·승인·반려·차단·생성·중복 건너뜀을 events 테이블에 기록
+              AI 추출값은 수정하지 않고, 담당자 입력값(기산일·입력자)은 따로 저장
+   알려진 한계 : 같은 계약을 다른 기한으로 다시 승인하면 업무가 하나 더 생김
+                → 다음 단계 "조건 변경 시 기존 업무 재검토"에서 처리
 
  ■ renewal_workflow.py  .................................. [실행 화면, CLI]
    실행 : python renewal_workflow.py                    ← AI 추출 (비용 발생)
           python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json   ← 비용 없음
    시연 : --decision approve --reviewer 이름  (입력 창 없이 결정)
+          --pdf sample_term.pdf --extraction fixtures/sample_renewal_term.json  (기간형)
+          --start-date YYYY-MM-DD  (기산일 입력)   --convention B  (응당일 기준)
    안전 : AI 추출이 실패하면 검토 건을 만들지 않고 중단
 
  ■ renewal_evaluate.py  ................................... [성능 측정]
@@ -193,7 +208,8 @@
           검증 판정 분포 (READY / BLOCKED / NOT_APPLICABLE)
           안전성 ① 검증 통과 오류: READY인데 실제로 틀림
                  ② 업무 누락: 자동갱신이 있는데 '해당 없음' 처리
-   실행 : python renewal_evaluate.py --set dev [--max-calls 3]  → renewal_eval_dev_r1.csv
+   실행 : python renewal_evaluate.py --set dev --prompt r2 [--max-calls 3] → renewal_eval_dev_r2.csv
+   저장 : AI 근거 문장·계약기간·기산 기준도 CSV에 저장 (오류 원인 직접 확인용)
 
  ■ test_renewal.py  ...................................... [자동 테스트]
    실행 : python -m pytest test_renewal.py -v   (API 비용 없음, 1초 이내)
@@ -367,7 +383,9 @@
 
   [구현됨]   계약서 입력 / 조항 탐색(실험) / LLM 추출 / 원문 근거 검증 / 성능 평가
              자동갱신 AI 추출 / 조건 검증(통지기한 계산) / 승인·반려 / 업무 생성 / 이력 관리
-  [미구현]   자동갱신 추출 성능 측정 / 조건 변경 시 재검토 / 영향 분류 / 앱 화면 연결
+             기간형 만료일 계산(기준 A/B) / 담당자 보완 입력(기산일)
+  [진행 중]  자동갱신 추출 성능 측정 (r1 개발셋 완료 → r2 개발셋 측정 예정)
+  [미구현]   조건 변경 시 재검토 / 영향 분류 / 앱 화면 연결
 
   다음 구현 후보 (순서대로):
     1) 자동갱신 추출 성능 측정 (CUAD "Renewal Term", "Notice Period To Terminate Renewal")

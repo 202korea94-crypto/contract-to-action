@@ -14,7 +14,7 @@ CUAD 정답과의 대응 (가정: 정확히 같은 개념은 아님)
                   (월 단위·영업일·숫자 여러 개는 일수 정답에서 제외)
 
 실행 (API 비용 발생, 계약서가 길어 건당 입력 토큰이 많음):
-  python renewal_evaluate.py --set dev                 ← 먼저 개발셋 25건
+  python renewal_evaluate.py --set dev --prompt r2     ← 먼저 개발셋 25건
   python renewal_evaluate.py --set test                ← 프롬프트 확정 후 평가셋 50건 (1회만)
   python renewal_evaluate.py --set dev --max-calls 3   ← 처음엔 3건만 시험
   중간에 멈춰도 다시 실행하면 이어서 진행한다.
@@ -31,7 +31,7 @@ from openai import AuthenticationError
 from common import load_cuad, split_renewal_sets, best_f1
 from prompts import RENEWAL_PROMPTS
 from renewal_extract import extract_renewal
-from renewal_rules import validate_renewal, parse_notice_days
+from renewal_rules import validate_renewal, parse_notice_days, as_list
 
 folder = Path(__file__).parent
 
@@ -41,9 +41,11 @@ EVAL_TODAY = date(2026, 11, 20)
 FIELDNAMES = [
     "contract", "stratum", "gold_renewal", "gold_notice_days",
     "pred_renewal", "pred_notice_days", "pred_expiration_date",
-    "status", "errors",
+    "pred_term_length", "pred_term_start_text", "pred_term_start_date",
+    "status", "expiration_source", "errors",
     "renewal_correct", "notice_correct", "evidence_f1",
     "false_accept", "missed_task",
+    "expiration_evidence", "renewal_evidence", "start_evidence",
     "input_tokens", "output_tokens",
 ]
 
@@ -67,8 +69,9 @@ def score(sample, extraction, result):
     # 근거 문장이 CUAD 정답 문장과 얼마나 겹치는가 (자동갱신이 있는 계약만)
     evidence_f1 = ""
     spans = gold["notice_spans"] + gold["renewal_spans"]
-    if gold["has_renewal"] and extraction.get("renewal_evidence"):
-        evidence_f1 = round(best_f1(extraction["renewal_evidence"], spans), 3)
+    renewal_ev = " ".join(as_list(extraction.get("renewal_evidence")))
+    if gold["has_renewal"] and renewal_ev:
+        evidence_f1 = round(best_f1(renewal_ev, spans), 3)
 
     # ① 검증 통과 오류: 승인 대기로 넘어갔는데(READY) 실제로는 틀린 경우
     false_accept = False
@@ -85,13 +88,22 @@ def score(sample, extraction, result):
         "pred_renewal": pred_renewal,
         "pred_notice_days": pred_days,
         "pred_expiration_date": extraction.get("expiration_date"),
+        "pred_term_length": json.dumps(extraction.get("term_length"), ensure_ascii=False)
+                            if extraction.get("term_length") else "",
+        "pred_term_start_text": extraction.get("term_start_text") or "",
+        "pred_term_start_date": extraction.get("term_start_date") or "",
         "status": status,
+        "expiration_source": result.get("expiration_source") or "",
         "errors": " / ".join(result["errors"]),
         "renewal_correct": renewal_correct,
         "notice_correct": notice_correct,
         "evidence_f1": evidence_f1,
         "false_accept": false_accept,
         "missed_task": missed_task,
+        # AI가 낸 근거 문장을 그대로 저장 → 원문 불일치 원인을 나중에 직접 확인할 수 있게
+        "expiration_evidence": json.dumps(as_list(extraction.get("expiration_evidence")), ensure_ascii=False),
+        "renewal_evidence": json.dumps(as_list(extraction.get("renewal_evidence")), ensure_ascii=False),
+        "start_evidence": json.dumps(as_list(extraction.get("start_evidence")), ensure_ascii=False),
     }
 
 
@@ -121,8 +133,9 @@ def summarize(rows, set_name, prompt):
     print("  근거 문장 평균 F1      :", f"{sum(f1s) / len(f1s):.3f}" if f1s else "-", "(CUAD 정답 문장 대비)")
 
     print("\n[검증 규칙의 판정]")
-    for status in ("READY", "BLOCKED", "NOT_APPLICABLE"):
+    for status in ("READY", "NEEDS_INPUT", "BLOCKED", "NOT_APPLICABLE"):
         print(f"  {status:<15}:", sum(r["status"] == status for r in rows))
+    print("  (NEEDS_INPUT: 값은 검증 통과, 기산일만 담당자 입력 필요)")
 
     print("\n[안전성] ← 이 시스템에서 가장 중요한 지표")
     print("  검증 통과 오류 (READY인데 틀림)  :", sum(is_true(r["false_accept"]) for r in rows))
@@ -136,7 +149,7 @@ def summarize(rows, set_name, prompt):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--set", choices=["dev", "test"], required=True)
-    parser.add_argument("--prompt", default="r1", choices=list(RENEWAL_PROMPTS))
+    parser.add_argument("--prompt", default="r2", choices=list(RENEWAL_PROMPTS))
     parser.add_argument("--max-calls", type=int, default=None, help="이번 실행에서 새로 호출할 최대 건수")
     args = parser.parse_args()
 

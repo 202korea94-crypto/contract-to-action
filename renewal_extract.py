@@ -2,7 +2,8 @@
 renewal_extract.py — 계약서에서 자동갱신 정보를 LLM으로 추출 [LLM]
 
 역할:
-  계약서 텍스트를 LLM에 보내 자동갱신 여부, 만료일, 통지일수, 근거 문장 2개를 받아온다.
+  계약서 텍스트를 LLM에 보내 자동갱신 여부, 만료일 또는 계약기간, 기산일, 통지일수,
+  근거 문장 목록을 받아온다.
   여기서는 "형식 정리"만 하고 옳고 그름은 판단하지 않는다.
   판단은 renewal_rules.validate_renewal 이 한다 (LLM과 Python의 역할 분리).
 
@@ -30,11 +31,16 @@ from prompts import RENEWAL_PROMPTS
 folder = Path(__file__).parent
 load_dotenv(folder / ".env")
 
-DEFAULT_PROMPT = "r1"
+DEFAULT_PROMPT = "r2"
 OUTPUT_DIR = folder / "extractions"
 
-FIELDS = ["auto_renewal", "expiration_date", "notice_days",
-          "expiration_evidence", "renewal_evidence"]
+FIELDS = ["auto_renewal", "expiration_date", "term_length", "term_start_text",
+          "term_start_date", "notice_days",
+          "expiration_evidence", "renewal_evidence", "start_evidence"]
+EVIDENCE_FIELDS = ("expiration_evidence", "renewal_evidence", "start_evidence")
+# r1 은 앞의 5개 항목만 반환한다. 없는 항목은 None/빈 값으로 둔다.
+R1_FIELDS = ["auto_renewal", "expiration_date", "notice_days",
+             "expiration_evidence", "renewal_evidence"]
 
 
 def read_pdf(path):
@@ -60,12 +66,18 @@ def tidy(raw):
     (예: auto_renewal 이 빠지면 None → renewal_rules 가 BLOCKED 로 보낸다)"""
     extraction = {field: raw.get(field) for field in FIELDS}
 
-    for field in ("expiration_evidence", "renewal_evidence"):
+    for field in EVIDENCE_FIELDS:
         if extraction[field] is None:
-            extraction[field] = ""
+            extraction[field] = []
+    if extraction["term_start_text"] is None:
+        extraction["term_start_text"] = ""
 
-    missing = [f for f in FIELDS if f not in raw]
-    return extraction, missing
+    return extraction
+
+
+def missing_fields(raw, prompt_name):
+    expected = R1_FIELDS if prompt_name == "r1" else FIELDS
+    return [f for f in expected if f not in raw]
 
 
 def extract_renewal(text, prompt_name=DEFAULT_PROMPT, client=None):
@@ -86,7 +98,8 @@ def extract_renewal(text, prompt_name=DEFAULT_PROMPT, client=None):
     )
 
     raw = parse_json_object(response.output_text)
-    extraction, missing = tidy(raw)
+    extraction = tidy(raw)
+    missing = missing_fields(raw, prompt_name)
 
     usage = getattr(response, "usage", None)
     extraction["_meta"] = {

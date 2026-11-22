@@ -36,8 +36,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     document         TEXT NOT NULL,
     document_sha256  TEXT NOT NULL,
     extraction_json  TEXT NOT NULL,      -- AI가 추출한 원본 값 (수정 없이 보관)
-    validation_json  TEXT NOT NULL,      -- Python 검증 결과
-    status           TEXT NOT NULL,      -- READY / BLOCKED / NOT_APPLICABLE / APPROVED / REJECTED
+    validation_json  TEXT NOT NULL,      -- Python 검증 결과 (담당자 입력값 포함)
+    status           TEXT NOT NULL,      -- READY / NEEDS_INPUT / BLOCKED / NOT_APPLICABLE / APPROVED / REJECTED
     created_at       TEXT NOT NULL
 );
 
@@ -118,7 +118,12 @@ def _log(conn, review_id, action, detail=""):
 
 
 # ===== 1. 검토 건 등록 =====
-def create_review(conn, document, document_sha256, extraction, validation):
+def create_review(conn, document, document_sha256, extraction, validation, human_inputs=None):
+    """human_inputs: 담당자가 보완 입력한 값 (예: {"term_start_date": "2027-01-01", "entered_by": "홍길동"}).
+    AI 추출값(extraction)은 수정하지 않고, 사람이 넣은 값은 따로 기록해 출처를 구분한다."""
+    if human_inputs:
+        validation = {**validation, "human_inputs": human_inputs}
+
     with conn:   # with 블록 안의 작업은 모두 성공하거나 모두 취소된다 (트랜잭션)
         cur = conn.execute(
             """INSERT INTO reviews
@@ -130,6 +135,8 @@ def create_review(conn, document, document_sha256, extraction, validation):
              validation["status"], _now()),
         )
         review_id = cur.lastrowid
+        if human_inputs:
+            _log(conn, review_id, "HUMAN_INPUT", json.dumps(human_inputs, ensure_ascii=False))
         _log(conn, review_id, "REVIEW_CREATED", f"검증 결과 {validation['status']}")
     return review_id
 
@@ -185,8 +192,9 @@ def decide(conn, review_id, decision, reviewer, comment=""):
 
 def _create_renewal_task(conn, review, validation):
     due = validation["notice_deadline"]
+    basis = f", 기간 계산 기준 {validation['term_convention']}" if validation.get("term_convention") else ""
     title = (f"[{review['document']}] 자동갱신 거절 통지 여부 결정 및 통지 "
-             f"(만료일 {validation['expiration_date']}, 통지 {validation['notice_days']}일 전)")
+             f"(만료일 {validation['expiration_date']}, 통지 {validation['notice_days']}일 전{basis})")
 
     # 통제 규칙 4: INSERT OR IGNORE + UNIQUE 제약 → 같은 업무가 이미 있으면 새로 만들지 않음
     cur = conn.execute(

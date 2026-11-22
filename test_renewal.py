@@ -343,3 +343,132 @@ def test_score_correct_case():
     assert row["status"] == "READY"
     assert row["false_accept"] is False and row["missed_task"] is False
     assert row["renewal_correct"] is True and row["notice_correct"] is True
+
+
+# ===== 6. 규칙 v2: 기간형 만료일, 기간 계산 기준 A/B, 떨어진 근거 문장 =====
+from renewal_rules import compute_term_end, term_mentioned
+
+# 실제 CUAD 계약서처럼 "기간만" 적혀 있고, 통지 문장이 따로 떨어진 계약
+SOURCE_TERM = (
+    "This Agreement is dated as of January 1, 2027 (the \"Effective Date\").\n"
+    "8.1 Term. The initial term of this Agreement shall be three (3) years from the Effective Date "
+    "and shall automatically renew for successive one (1) year periods.\n"
+    "8.2 Non-renewal. Either party may elect not to renew by giving written notice at least\n"
+    "ninety (90) days prior to the end of the then-current term.\n"
+)
+TERM_EV = ("The initial term of this Agreement shall be three (3) years from the Effective Date "
+           "and shall automatically renew for successive one (1) year periods.")
+NOTICE_EV = ("Either party may elect not to renew by giving written notice at least ninety (90) days "
+             "prior to the end of the then-current term.")
+START_EV = 'This Agreement is dated as of January 1, 2027 (the "Effective Date").'
+
+
+def term_extraction(**changes):
+    data = {
+        "auto_renewal": True,
+        "expiration_date": None,
+        "term_length": {"value": 3, "unit": "years"},
+        "term_start_text": "the Effective Date",
+        "term_start_date": None,
+        "notice_days": 90,
+        "expiration_evidence": [TERM_EV],
+        "renewal_evidence": [TERM_EV, NOTICE_EV],        # 떨어진 두 문장
+        "start_evidence": [],
+    }
+    data.update(changes)
+    return data
+
+
+@pytest.mark.parametrize("start, term, conv, expected", [
+    (date(2027, 1, 1), {"value": 3, "unit": "years"}, "A", date(2029, 12, 31)),
+    (date(2027, 1, 1), {"value": 3, "unit": "years"}, "B", date(2030, 1, 1)),
+    (date(2027, 3, 15), {"value": 6, "unit": "months"}, "A", date(2027, 9, 14)),
+    (date(2027, 1, 31), {"value": 1, "unit": "months"}, "A", date(2027, 2, 28)),   # 응당일 없음 → 말일
+    (date(2027, 1, 31), {"value": 1, "unit": "months"}, "B", date(2027, 2, 28)),
+    (date(2028, 2, 29), {"value": 1, "unit": "years"}, "A", date(2029, 2, 28)),    # 윤년 2/29 → 말일
+    (date(2027, 1, 1), {"value": 90, "unit": "days"}, "A", date(2027, 3, 31)),
+])
+def test_compute_term_end(start, term, conv, expected):
+    assert compute_term_end(start, term, conv) == expected
+
+
+def test_term_mentioned_digits_words_and_unit():
+    assert term_mentioned({"value": 3, "unit": "years"}, "three (3) years from the date")
+    assert term_mentioned({"value": 2, "unit": "years"}, "a term of two years")
+    assert term_mentioned({"value": 5, "unit": "years"}, "the five (5) year term")
+    assert not term_mentioned({"value": 3, "unit": "months"}, "three (3) years")     # 단위 다름
+    assert not term_mentioned({"value": 1, "unit": "years"}, "ten (10) years")       # 10 안의 1 아님
+
+
+def test_relative_term_without_start_needs_input():
+    result = validate_renewal(term_extraction(), SOURCE_TERM, today=TODAY)
+    assert result["status"] == "NEEDS_INPUT"
+    assert result["expiration_date"] is None
+    assert any("기산일" in w for w in result["warnings"])
+
+
+def test_relative_term_with_human_start_date_is_ready():
+    result = validate_renewal(term_extraction(), SOURCE_TERM, today=TODAY,
+                              start_date_input=date(2027, 1, 1))
+    assert result["status"] == "READY"
+    assert result["expiration_date"] == "2029-12-31"           # 기준 A
+    assert result["notice_deadline"] == "2029-10-02"           # 2029-12-31 − 90일
+    assert result["expiration_source"] == "계산 (기산일 담당자 입력)"
+    assert result["term_convention"] == "A"
+    assert any("B 기준이면 만료일 2030-01-01" in w for w in result["warnings"])   # B 참고 표시
+
+
+def test_convention_b_option():
+    result = validate_renewal(term_extraction(), SOURCE_TERM, today=TODAY,
+                              start_date_input=date(2027, 1, 1), convention="B")
+    assert result["expiration_date"] == "2030-01-01"
+    assert any("A 기준이면 만료일 2029-12-31" in w for w in result["warnings"])
+
+
+def test_start_date_from_contract_is_ready():
+    result = validate_renewal(
+        term_extraction(term_start_date="2027-01-01", start_evidence=[START_EV]),
+        SOURCE_TERM, today=TODAY)
+    assert result["status"] == "READY"
+    assert result["expiration_source"] == "계산 (기산일 계약서 명시)"
+
+
+def test_start_date_not_in_its_evidence_is_ignored():
+    # AI가 기산일을 지어냈다면 쓰지 않고 담당자 입력을 요구한다
+    result = validate_renewal(
+        term_extraction(term_start_date="2026-06-01", start_evidence=[START_EV]),
+        SOURCE_TERM, today=TODAY)
+    assert result["status"] == "NEEDS_INPUT"
+
+
+def test_wrong_term_length_is_blocked():
+    result = validate_renewal(term_extraction(term_length={"value": 5, "unit": "years"}),
+                              SOURCE_TERM, today=TODAY, start_date_input=date(2027, 1, 1))
+    assert result["status"] == "BLOCKED"
+
+
+def test_one_fabricated_sentence_among_many_is_blocked():
+    fake = NOTICE_EV.replace("ninety (90)", "sixty (60)")
+    result = validate_renewal(term_extraction(renewal_evidence=[TERM_EV, fake], notice_days=60),
+                              SOURCE_TERM, today=TODAY, start_date_input=date(2027, 1, 1))
+    assert result["status"] == "BLOCKED"
+    assert any("근거 문장 2" in e for e in result["errors"])
+
+
+def test_unit_conversion_by_ai_is_blocked():
+    # 원문 "six (6) weeks" 를 AI가 42일로 바꾼 실제 사례 (개발셋 SLOVAK)
+    src = "The contract renews automatically unless notice is given at least six (6) weeks prior to the renewal date. " \
+          "It is valid until December 31, 2028."
+    ext = {"auto_renewal": True, "expiration_date": "2028-12-31", "notice_days": 42,
+           "expiration_evidence": "It is valid until December 31, 2028.",
+           "renewal_evidence": "The contract renews automatically unless notice is given at least six (6) weeks prior to the renewal date."}
+    result = validate_renewal(ext, src, today=TODAY)
+    assert result["status"] == "BLOCKED"
+    assert any("42일" in e for e in result["errors"])
+
+
+def test_needs_input_cannot_be_approved(conn):
+    result = validate_renewal(term_extraction(), SOURCE_TERM, today=TODAY)
+    rid = task_store.create_review(conn, "term.pdf", "sha-term", term_extraction(), result)
+    with pytest.raises(task_store.ApprovalError):
+        task_store.decide(conn, rid, "APPROVED", "홍길동")

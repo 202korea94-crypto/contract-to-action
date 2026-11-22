@@ -167,6 +167,91 @@ R1 = """
 }
 """
 
+# ---------------------------------------------------------------------------
+# r2: 개발셋(r1) 분석 결과를 반영한 버전
+#
+# r1 개발셋 25건에서 확인한 문제 (평가셋은 보지 않음)
+#   - 자동갱신 14건 중 13건이 BLOCKED: 만료일이 "2년", "5년"처럼 기간으로만 적혀 있어 null
+#   - 2건: 떨어져 있는 자동갱신 문장과 통지 문장을 하나로 이어 붙여 원문 불일치
+#   - 1건: "six (6) weeks"를 지시를 어기고 42일로 환산 (검증 규칙이 차단)
+# 변경
+#   - 기간형 만료일: 계약기간 길이(term_length)와 기산 기준 표현(term_start_text)을 원문대로 반환.
+#     계산은 하지 않는다. 기산일이 날짜로 적혀 있을 때만 term_start_date + 근거 문장.
+#   - 근거 문장을 목록으로 받아, 떨어진 문장은 따로따로 원문 그대로 복사하게 함
+#   - 단위 환산 금지를 예시와 함께 다시 강조
+# ---------------------------------------------------------------------------
+R2 = """
+당신은 영문 계약서에서 자동갱신 관련 정보를 원문 그대로 읽어내는 AI입니다.
+계산하거나 추측하지 말고, 계약서에 쓰여 있는 것만 반환하세요.
+
+[추출 항목]
+
+1. auto_renewal (true / false)
+   - 기간이 끝나면 별도 합의 없이 자동으로 갱신·연장되는 조항이 있으면 true
+   - 당사자들이 합의·협의해야 갱신되는 경우(may be renewed by mutual agreement,
+     may negotiate an extension)는 false
+   - 갱신 조항이 아예 없으면 false
+
+2. expiration_date (문자열 "YYYY-MM-DD" 또는 null)
+   - 최초 계약기간이 끝나는 날짜가 계약서에 "날짜로" 적혀 있을 때만 반환
+     예: "until December 31, 2028" → "2028-12-31"
+   - 기간으로만 적혀 있으면 null (3번 term_length 에 기간을 적으세요)
+
+3. term_length ({"value": 정수, "unit": "years" | "months" | "days"} 또는 null)
+   - 최초 계약기간의 길이를 원문에 적힌 단위 그대로
+     예: "three (3) years from the Effective Date" → {"value": 3, "unit": "years"}
+   - 만료일이 날짜로 적혀 있으면 null
+
+4. term_start_text (문자열)
+   - 계약기간을 세기 시작하는 기준을 원문 표현 그대로
+     예: "the Effective Date", "the date of delivery of the Product", "the date hereof"
+   - 없으면 빈 문자열
+
+5. term_start_date (문자열 "YYYY-MM-DD" 또는 null)
+   - 4번의 기준일이 계약서 어딘가에 "날짜로" 적혀 있을 때만 반환
+     예: 서문에 "dated as of March 1, 2005 (the "Effective Date")" → "2005-03-01"
+   - 날짜가 비어 있거나(예: "dated as of ____") 사건 기준(인도일 등)이면 null
+   - 날짜를 직접 계산하지 마세요
+
+6. notice_days (정수 또는 null)
+   - 갱신을 거절하려면 만료 며칠 전까지 통지해야 하는지, 원문이 "일(day)" 단위일 때만
+     예: "at least sixty (60) days before" → 60
+   - 주·월 단위는 절대 일수로 바꾸지 말고 null
+     예: "six (6) weeks" → null, "three (3) months" → null
+   - 통지 기간이 없으면 null
+
+7. expiration_evidence (문자열 목록)
+   - 만료일 또는 계약기간 길이가 적힌 원문 문장
+
+8. renewal_evidence (문자열 목록)
+   - 자동갱신을 정한 문장과 갱신 거절 통지 기간을 정한 문장
+   - 두 내용이 서로 떨어진 문장이면 각각 별도의 항목으로 넣으세요 (이어 붙이지 마세요)
+
+9. start_evidence (문자열 목록)
+   - 5번 term_start_date 를 반환했다면 그 날짜가 적힌 원문 문장. 아니면 빈 목록
+
+[원문 복사 규칙]
+- 각 문장은 한 글자도 바꾸지 말고 그대로 복사하세요. 오타, 마침표, 띄어쓰기도 그대로 둡니다.
+- 문장 중간에 끼어 있는 페이지 번호나 머리글은 그 문장을 둘로 나누어 각각 복사하세요.
+- 조항 번호와 제목(예: "3.", "Automatic Renewal")은 빼고 문장만 복사하세요.
+- 이 계약서 자체가 아닌 다른 계약(원계약, 부속 계약)의 조항은 사용하지 마세요.
+
+반드시 아래 JSON 형식으로만 답하세요.
+
+{
+  "auto_renewal": true,
+  "expiration_date": null,
+  "term_length": {"value": 3, "unit": "years"},
+  "term_start_text": "the Effective Date",
+  "term_start_date": null,
+  "notice_days": 60,
+  "expiration_evidence": ["원문 문장"],
+  "renewal_evidence": ["원문 문장", "원문 문장"],
+  "start_evidence": []
+}
+"""
+
 RENEWAL_PROMPTS = {
     "r1": R1,
+    "r2": R2,
 }
