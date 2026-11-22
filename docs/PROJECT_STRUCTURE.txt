@@ -26,6 +26,9 @@
   ├─ multi_clause.py            P1  ├ ① 계약서 검토 앱
   ├─ report_generator.py        P1  ┘
   │
+  ├─ review_app.py              P1  ┐ ★ 승인 화면 (Streamlit) — 면접 시연용
+  ├─ test_review_app.py         P1  ┘ 화면 자동 테스트 8개 (AppTest, 브라우저 없이)
+  │
   ├─ renewal_extract.py         P1  ┐ [LLM] 자동갱신 정보 추출
   ├─ renewal_rules.py           P1  ├ ⑦ 자동갱신 통지 업무 (추출 → 검증 → 승인 → 업무 생성)
   ├─ task_store.py              P1  ┤
@@ -146,6 +149,18 @@
 ────────────────────────────────────────────────────────────────────────────────
  P1 │ ⑦ 자동갱신 통지 업무 ─ AI 결과가 사람 승인을 거쳐 업무로 바뀌는 흐름
 ────────────────────────────────────────────────────────────────────────────────
+
+ ■ review_app.py  ........................................ [승인 화면, Streamlit]
+   실행 : streamlit run review_app.py
+   화면 : 사이드바 — 담당자 이름(필수), 기간 계산 기준 A/B (바꾸면 자동 재계산)
+          ① 검토     — 시연 시나리오 4개(API 비용 없음) 또는 PDF 업로드 + AI 추출
+                       → 판정 상태 → 값·근거 문장 → (NEEDS_INPUT) 기산일 입력 → 조건 변경 표시
+                       → 승인/반려 (READY 가 아니면 승인 버튼 비활성)
+          ② 업무 목록 — 진행 중 / 대체됨 (어떤 업무로 대체됐는지)
+          ③ 이력     — 모든 상태 변화 (감사 추적)
+   원칙 : 화면은 보여주고 입력받는 일만 한다. 승인 가능 여부의 최종 판단은
+          task_store.decide() 와 DB 트리거가 한다 (버튼 표시가 잘못돼도 규칙은 지켜짐)
+   테스트: python -m pytest test_review_app.py -v  (정상·예외·기간형·기준 전환·조건 변경)
 
    계약서 PDF ─▶ renewal_extract.py ─▶ 추출 결과(JSON, _meta 포함)
                  [LLM] 값·근거 추출          │  (또는 fixtures/ 의 준비된 JSON)
@@ -352,7 +367,8 @@
         python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json
    8-3) python renewal_workflow.py --extraction fixtures/sample_renewal_tampered.json
    9) python sample_check.py             ← 단건 확인
-  10) streamlit run app.py               ← 앱
+  10) streamlit run review_app.py        ← ★ 자동갱신 승인 화면 (면접 시연용)
+      streamlit run app.py               ← 7개 조항 분석 앱
 
   [선택: 실험]
   11) python retrieval_experiment.py     (비용 없음)
@@ -401,11 +417,11 @@
              기간형 만료일 계산(기준 A/B) / 담당자 보완 입력(기산일)
   [진행 중]  자동갱신 추출 성능 측정 (개발셋 r1 → r2 + 규칙 v3 완료, 평가셋 측정 예정)
              조건 변경 시 기존 업무 대체 (계약 ID, 승인 후에만 대체, 이력 보존)
-  [미구현]   영향 분류 / 앱 화면 연결
+             승인 화면 (Streamlit, 자동 테스트 포함)
+  [미구현]   영향 분류
 
   다음 구현 후보 (순서대로):
-    1) app.py(Streamlit)에 승인 화면 연결 (검토 목록 → 근거 확인 → 기산일 입력 → 승인/반려)
-    2) 폴더 구조 정리 + README (포트폴리오 첫 화면)
-    3) 개선 후보 (EXPERIMENT_LOG 2-10): 업무 누락 방지 장치, 통지기간 담당자 입력
+    1) 폴더 구조 정리 + README (포트폴리오 첫 화면)
+    2) 개선 후보 (EXPERIMENT_LOG 2-10): 업무 누락 방지 장치, 통지기간 담당자 입력
 
 ================================================================================
