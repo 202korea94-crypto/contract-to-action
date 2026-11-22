@@ -202,6 +202,16 @@ RENEWAL_STRATA = {
     "no_renewal":       (20, 10),   # 자동갱신 조항 없음
 }
 
+# 두 번째 평가셋 (2026-11-22 추가) — 규칙 v4·v5는 첫 평가셋 검토에서 출발했으므로,
+# 그 효과를 '아직 AI에게 보여준 적 없는 계약서'로 다시 확인하기 위해 만든다.
+# 평가셋·개발셋을 다 채운 뒤 남은 계약서에서만 뽑으므로 기존 두 세트는 바뀌지 않는다.
+# notice_days 층은 남은 계약서가 16건뿐이라 renewal_other 를 14건으로 맞춰 자동갱신 30건을 유지한다.
+RENEWAL_TEST2_STRATA = {
+    "notice_days":   16,
+    "renewal_other": 14,
+    "no_renewal":    20,
+}
+
 
 def get_answers(contract, category):
     """CUAD 항목(예: "Renewal Term")의 정답 문장 목록. 없으면 빈 리스트."""
@@ -249,10 +259,12 @@ def renewal_gold(contract):
 def split_renewal_sets(dataset):
     """자동갱신 평가용 평가셋·개발셋. CUAD 순서대로 층별로 평가셋을 먼저 채우고 남는 것을 개발셋으로.
     무작위가 없어 언제 실행해도 같은 결과가 나온다.
-    반환: {"test": [...], "dev": [...], "eligible": n}
+    반환: {"test": [...], "dev": [...], "test2": [...], "eligible": n}
+    test2 는 앞의 두 세트를 다 채운 뒤 남은 계약서로 채운다 (두 번째 평가셋).
     각 원소: {"contract", "context", "gold"}"""
     test = {k: [] for k in RENEWAL_STRATA}
     dev = {k: [] for k in RENEWAL_STRATA}
+    test2 = {k: [] for k in RENEWAL_STRATA}
     eligible = 0
 
     for contract in dataset["data"]:
@@ -270,9 +282,11 @@ def split_renewal_sets(dataset):
             test[k].append(sample)
         elif len(dev[k]) < n_dev:
             dev[k].append(sample)
+        elif len(test2[k]) < RENEWAL_TEST2_STRATA[k]:
+            test2[k].append(sample)
 
     flat = lambda groups: [s for k in RENEWAL_STRATA for s in groups[k]]
-    return {"test": flat(test), "dev": flat(dev), "eligible": eligible}
+    return {"test": flat(test), "dev": flat(dev), "test2": flat(test2), "eligible": eligible}
 
 
 def find_contract(dataset, prefix):

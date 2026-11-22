@@ -170,7 +170,7 @@
   (터미널 줄 앞에 (.venv) 가 있는지 먼저 확인)
 
   python -m pip install -r requirements.txt                   라이브러리 설치
-  python -m pytest test_renewal.py test_review_app.py -v      전체 테스트 (129개, 비용 없음)
+  python -m pytest test_renewal.py test_review_app.py -v      전체 테스트 (130개, 비용 없음)
   streamlit run review_app.py                                 승인 화면
   python api_connection_test.py                               API 연결 확인 (비용 드는 실행 전)
 

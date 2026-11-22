@@ -779,3 +779,20 @@ def test_task_title_shows_weeks_and_human_input(conn):
     assert "통지 6주 전" in task["title"] and "담당자 입력" in task["title"]
     actions = [e["action"] for e in task_store.list_events(conn, rid)]
     assert "HUMAN_INPUT" in actions
+
+
+# ===== 10. 데이터 분리 (CUAD 데이터가 있을 때만) =====
+from pathlib import Path as _Path
+from common import DATA_PATH
+
+
+@pytest.mark.skipif(not _Path(DATA_PATH).exists(), reason="CUAD 데이터 없음 (prepare_cuad.py 실행 필요)")
+def test_renewal_sets_do_not_overlap_and_keep_sizes():
+    # 평가셋·개발셋·두 번째 평가셋이 겹치면 측정 결과를 믿을 수 없다
+    from common import load_cuad, split_renewal_sets
+    sets = split_renewal_sets(load_cuad())
+    names = {k: {s["contract"] for s in sets[k]} for k in ("test", "dev", "test2")}
+    assert (len(names["test"]), len(names["dev"]), len(names["test2"])) == (50, 25, 50)
+    assert not names["test"] & names["dev"]
+    assert not names["test"] & names["test2"]
+    assert not names["dev"] & names["test2"]

@@ -88,8 +88,9 @@ flowchart LR
 | 통지일수 정확도 (정답이 "N days"로 명확한 계약) | **20 / 20** |
 | 자동갱신 판정 정확도 (CUAD 기준) | 47 / 50 |
 | 검증을 통과했는데 틀린 건 (READY 8건 근거 문장 사람 검토) | **0건** |
-| 자동갱신이 있는 30건 중 바로 승인 가능 + 기산일만 입력 | 8 + 6 = **14건** |
-| 실제 업무 누락 (사람 검토 후) | 1건 → 누락 방지 장치(규칙 v4) 추가 후 사람 확인으로 올라감 |
+| 자동갱신이 있는 30건 중 바로 승인 가능 + 값 하나만 입력 | 규칙 v3 8 + 6 = 14건 → **v5 8 + 12 = 20건** |
+| 원문을 다시 봐야 하는 건 (BLOCKED) | v3 13건 → **v5 9건** (누락 방지로 올라온 2건 포함) |
+| 실제 업무 누락 (사람 검토 후) | v3 1건 → **v5 0건** (남은 자동 지표 1건은 CUAD 정답 표시 오류) |
 
 ### 만료 조항 원문 추출 — 프롬프트 개선 (평가셋 30건, 15,000자 이하, 각 1회 실행)
 
@@ -172,7 +173,7 @@ python renewal_evaluate.py --set dev --prompt r2 --revalidate   # 규칙만 바�
 | | `renewal_workflow.py` | 터미널용 실행 흐름 |
 | **공통** | `common.py` | 원문 대조·채점 기준, 평가셋/개발셋 분리 |
 | | `prompts.py` | 프롬프트 버전 보관 (만료 조항 p1·p2, 자동갱신 r1·r2) |
-| **테스트** | `test_renewal.py`, `test_review_app.py` | 규칙·통제·조건 변경·화면 자동 테스트 129개 |
+| **테스트** | `test_renewal.py`, `test_review_app.py` | 규칙·통제·조건 변경·화면 자동 테스트 130개 |
 | **성능 측정** | `renewal_evaluate.py` | 자동갱신 추출·검증 성능 (CUAD) |
 | | `batch_evaluate.py`, `prompt_experiment.py`, `error_analysis.py`, `rescore_results.py` | 만료 조항 추출 실험 |
 | **이전 단계** | `app.py`, `multi_clause.py`, `report_generator.py` | 7개 핵심 조항 요약 앱 (초기 버전) |

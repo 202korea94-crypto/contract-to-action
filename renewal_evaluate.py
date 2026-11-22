@@ -16,6 +16,7 @@ CUAD 정답과의 대응 (가정: 정확히 같은 개념은 아님)
 실행 (API 비용 발생, 계약서가 길어 건당 입력 토큰이 많음):
   python renewal_evaluate.py --set dev --prompt r2     ← 먼저 개발셋 25건
   python renewal_evaluate.py --set test                ← 프롬프트 확정 후 평가셋 50건 (1회만)
+  python renewal_evaluate.py --set test2               ← 두 번째 평가셋 50건 (규칙 v4·v5 재확인용, 1회만)
   python renewal_evaluate.py --set dev --max-calls 3   ← 처음엔 3건만 시험
   python renewal_evaluate.py --set dev --prompt r2 --revalidate
       ← API 호출 없이, 저장된 AI 답변을 현재 검증 규칙으로 다시 판정 (규칙만 바꿨을 때)
@@ -230,7 +231,7 @@ def summarize(rows, set_name, prompt):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--set", choices=["dev", "test"], required=True)
+    parser.add_argument("--set", choices=["dev", "test", "test2"], required=True)
     parser.add_argument("--prompt", default="r2", choices=list(RENEWAL_PROMPTS))
     parser.add_argument("--max-calls", type=int, default=None, help="이번 실행에서 새로 호출할 최대 건수")
     parser.add_argument("--revalidate", action="store_true",
