@@ -42,6 +42,7 @@ SCENARIOS = {
     "② 예외 — AI가 통지일수를 잘못 추출": ("sample.pdf", "fixtures/sample_renewal_tampered.json", "sample"),
     "③ 기간형 — 기산일 입력이 필요한 계약": ("sample_term.pdf", "fixtures/sample_renewal_term.json", "sample_term"),
     "④ 조건 변경 — ①의 개정 계약서": ("sample_amended.pdf", "fixtures/sample_renewal_amended.json", "sample"),
+    "⑤ 누락 방지 — AI가 자동갱신을 놓친 경우": ("sample.pdf", "fixtures/sample_renewal_missed.json", "sample"),
 }
 
 STATUS_VIEW = {
@@ -222,6 +223,12 @@ def review_tab(conn, reviewer):
         st.markdown(f"- ✗ {e}")
     for w in res["warnings"]:
         st.markdown(f"- ! {w}")
+    # v4 업무 누락 방지: AI가 '자동갱신 아님'이라 했지만 원문에서 찾은 표현
+    hints = res.get("renewal_hints") or []
+    if hints:
+        st.markdown("#### 원문에서 찾은 자동갱신 표현 (AI 판단과 다름)")
+        for i, hint in enumerate(hints, 1):
+            st.markdown(f"{i}. {hint}")
 
     show_values(review)
     show_evidence(review["extraction"])

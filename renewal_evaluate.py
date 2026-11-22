@@ -46,7 +46,7 @@ FIELDNAMES = [
     "pred_term_length", "pred_term_start_text", "pred_term_start_date",
     "rules_version", "status", "expiration_source", "errors",
     "renewal_correct", "notice_correct", "evidence_f1",
-    "false_accept", "missed_task",
+    "false_accept", "missed_task", "hint_flagged",
     "expiration_evidence", "renewal_evidence", "start_evidence",
     "input_tokens", "output_tokens",
 ]
@@ -86,6 +86,9 @@ def score(sample, extraction, result):
     # ② 업무 누락: 자동갱신이 있는데 '해당 없음'으로 처리되어 사람도 안 보게 되는 경우
     missed_task = gold["has_renewal"] and status == "NOT_APPLICABLE"
 
+    # ③ 누락 방지 장치(v4)가 작동한 건: AI는 '아님'인데 원문 표현 때문에 사람에게 올라감
+    hint_flagged = bool(result.get("renewal_hints"))
+
     return {
         "pred_renewal": pred_renewal,
         "pred_notice_days": pred_days,
@@ -103,6 +106,7 @@ def score(sample, extraction, result):
         "evidence_f1": evidence_f1,
         "false_accept": false_accept,
         "missed_task": missed_task,
+        "hint_flagged": hint_flagged,
         # AI가 낸 근거 문장을 그대로 저장 → 원문 불일치 원인을 나중에 직접 확인할 수 있게
         "expiration_evidence": json.dumps(as_list(extraction.get("expiration_evidence")), ensure_ascii=False),
         "renewal_evidence": json.dumps(as_list(extraction.get("renewal_evidence")), ensure_ascii=False),
@@ -211,6 +215,9 @@ def summarize(rows, set_name, prompt):
     print("\n[안전성] ← 이 시스템에서 가장 중요한 지표")
     print("  검증 통과 오류 (READY인데 틀림)  :", sum(is_true(r["false_accept"]) for r in rows))
     print("  업무 누락 (있는데 '해당 없음')   :", sum(is_true(r["missed_task"]) for r in rows))
+    flagged = [r for r in rows if is_true(r.get("hint_flagged"))]
+    rescued = sum(is_true(r["gold_renewal"]) for r in flagged)
+    print(f"  누락 방지 장치가 올린 건        : {len(flagged)} (실제 자동갱신 {rescued}, 불필요 {len(flagged) - rescued})")
 
     tin = sum(int(r["input_tokens"] or 0) for r in rows)
     tout = sum(int(r["output_tokens"] or 0) for r in rows)

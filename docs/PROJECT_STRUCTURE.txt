@@ -51,7 +51,7 @@
   ├─ sample.pdf              만료일이 날짜로 명시된 계약
   ├─ sample_term.pdf         "효력 발생일부터 3년" 기간형 계약
   ├─ sample_amended.pdf      sample.pdf 의 개정본 (만료일 연장)
-  ├─ fixtures/               시나리오별 추출 결과 (정상·AI 오류·기간형·개정)
+  ├─ fixtures/               시나리오별 추출 결과 (정상·AI 오류·기간형·개정·누락)
   │
   │ ── 설정 ──────────────────────────────────────────────────────────
   ├─ requirements.txt        라이브러리 (버전 고정)
@@ -90,12 +90,14 @@
 
 
 ================================================================================
- 3. 판정 규칙 요약 (renewal_rules.py, RULES_VERSION = v3)
+ 3. 판정 규칙 요약 (renewal_rules.py, RULES_VERSION = v4)
 ================================================================================
 
   판정 순서
    1. 자동갱신 여부가 true/false 가 아님        → BLOCKED   (해당 없음으로 넘기지 않음)
-   2. 자동갱신 false                            → NOT_APPLICABLE
+   2. 자동갱신 false
+      원문에 자동갱신 표현이 있음 (v4 키워드 검사) → BLOCKED   (업무 누락 방지)
+      없음                                       → NOT_APPLICABLE
    3. 근거 문장이 원문에 글자 그대로 없음        → BLOCKED   (문장마다 따로 확인)
    4. 통지일수 형식 오류 / 근거에 그 숫자 없음   → BLOCKED
    5. 만료일 결정
@@ -165,7 +167,7 @@
   (터미널 줄 앞에 (.venv) 가 있는지 먼저 확인)
 
   python -m pip install -r requirements.txt                   라이브러리 설치
-  python -m pytest test_renewal.py test_review_app.py -v      전체 테스트 (94개, 비용 없음)
+  python -m pytest test_renewal.py test_review_app.py -v      전체 테스트 (108개, 비용 없음)
   streamlit run review_app.py                                 승인 화면
   python api_connection_test.py                               API 연결 확인 (비용 드는 실행 전)
 
@@ -188,8 +190,8 @@
   [완료]  자동갱신 통지 업무 한 종류에 대해
           AI 추출 → 근거 검증 → 기간형 만료일 계산(기준 A/B) → 기산일 보완 입력
           → 승인 통제 → 업무 생성 → 조건 변경 시 대체 → 이력 → 화면 → 성능 측정
+          + 업무 누락 방지 (규칙 v4, EXPERIMENT_LOG.md 2-11)
   [기록]  개선 후보 (EXPERIMENT_LOG.md 2-10)
-          - 업무 누락 방지: AI가 '자동갱신 아님'이어도 원문에 자동갱신 표현이 있으면 사람 확인
           - 통지기간 담당자 입력: 주·월 단위 통지기간
   [미구현] 지급·검수 등 다른 조항, 회계 검토 항목 연결
 ================================================================================

@@ -1,0 +1,8 @@
+{
+  "_note": "누락 방지 시나리오: sample.pdf 에는 자동갱신 조항이 있지만 AI가 '자동갱신 아님'으로 잘못 판단했다고 가정한 결과 (규칙 v4가 원문 표현으로 잡아내야 함)",
+  "auto_renewal": false,
+  "expiration_date": "2028-12-31",
+  "notice_days": null,
+  "expiration_evidence": "The initial term of this Agreement shall commence on January 1, 2027 and continue until December 31, 2028, unless terminated earlier in accordance with Section 4. The initial expiration date is December 31, 2028.",
+  "renewal_evidence": []
+}

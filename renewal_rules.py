@@ -8,6 +8,7 @@ renewal_rules.py — 자동갱신 통지기한 계산과 검증 규칙 [PY 전�
 
 판정 결과 (status):
   NOT_APPLICABLE : 자동갱신 조항이 없음 → 통지 업무 대상 아님
+                   (단, 원문에 자동갱신 표현이 보이면 BLOCKED 로 올린다 — v4 업무 누락 방지)
   BLOCKED        : 검증 실패 → 승인 불가, 사람이 원문을 직접 확인해야 함
   NEEDS_INPUT    : 값은 맞지만 기산일(계약 시작일)이 계약서에 날짜로 없음
                    → 담당자가 기산일을 입력하면 다시 검증한다
@@ -34,7 +35,7 @@ import re
 
 from common import verify_evidence, normalize_text
 
-RULES_VERSION = "v3"         # 평가 결과에 기록해 어떤 규칙으로 판정했는지 남긴다
+RULES_VERSION = "v4"         # 평가 결과에 기록해 어떤 규칙으로 판정했는지 남긴다
 
 MAX_NOTICE_DAYS = 365        # 이보다 큰 통지일수는 추출 오류로 의심
 MAX_TERM_YEARS = 50          # 이보다 긴 계약기간은 추출 오류로 의심
@@ -48,6 +49,28 @@ NUMBER_WORDS = {
     8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve", 15: "fifteen",
     18: "eighteen", 20: "twenty", 24: "twenty-four", 30: "thirty", 36: "thirty-six",
 }
+
+# 업무 누락 방지(v4): AI가 "자동갱신 아님"이라고 해도 원문에 이런 표현이 있으면 사람에게 보낸다.
+# 패턴은 평가셋을 제외한 CUAD 계약서(287건)로 만들었다:
+#   자동갱신 정답 80건 중 66건 검출, 자동갱신 없는 207건 중 5건 오탐.
+# 못 잡는 14건은 대부분 "합의하면 연장할 수 있다" 같은 선택적 갱신(자동갱신 아님)이다.
+# 목적은 '정답 맞히기'가 아니라 '놓치지 않기'라서, 조금 넓게 잡고 사람이 거르게 한다.
+RENEWAL_HINT_PATTERNS = [
+    r"automatic(?:ally)?\s+(?:be\s+)?(?:renew|extend|continu)\w*",       # automatically renew
+    r"automatic\s+(?:\w+\s+){0,2}(?:renewals?|extensions?)",              # automatic annual renewals
+    r"auto[- ]?renew\w*",                                                # auto-renewal
+    r"(?:renew|extend)(?:s|ed)?\s+automatically",                        # renew automatically
+    r"(?:renew|extend|continue)\w*\s+(?:\w+\s+){0,6}?for\s+(?:\w+\s+){0,2}"
+    r"(?:successive|additional|consecutive|subsequent|further)\b",       # renew ... for successive
+    r"(?:year|month)[- ]to[- ](?:year|month)",                           # year-to-year
+    r"unless\s+(?:either|one|any)\s+party\s+(?:gives?|provides?|delivers?|sends?|serves?)"
+    r"\s+(?:\w+\s+){0,6}?notice",                                        # unless either party gives notice
+    r"notice\s+(?:\w+\s+){0,3}(?:not\s+to\s+renew|non-\s?renewal)",       # notice of non-renewal
+    r"(?:intent(?:ion)?|elect(?:s|ion)?)\s+not\s+to\s+(?:renew|extend)",   # intention not to renew
+]
+_RENEWAL_HINT_RX = [re.compile(p, re.IGNORECASE) for p in RENEWAL_HINT_PATTERNS]
+HINT_CONTEXT_CHARS = 120     # 걸린 표현 앞뒤로 보여줄 글자 수
+MAX_HINTS = 3                # 화면에 보여줄 최대 개수
 
 
 # ===== 1. 값 변환 =====
@@ -210,6 +233,25 @@ def compute_notice_deadline(expiration, notice_days):
     return expiration - timedelta(days=notice_days)
 
 
+def find_renewal_hints(source_text, max_hints=MAX_HINTS):
+    """원문에서 자동갱신을 암시하는 표현을 찾아 앞뒤 문맥과 함께 돌려준다.
+    AI를 다시 부르지 않는 단순 키워드 검사다 (비용 없음, 결과가 항상 같음)."""
+    if not source_text:
+        return []
+    found = []                      # (시작 위치, 문맥)
+    for rx in _RENEWAL_HINT_RX:
+        for m in rx.finditer(source_text):
+            # 이미 찾은 문맥과 겹치면 같은 문장으로 보고 건너뛴다
+            if any(abs(m.start() - pos) < HINT_CONTEXT_CHARS for pos, _ in found):
+                continue
+            start = max(0, m.start() - HINT_CONTEXT_CHARS)
+            end = min(len(source_text), m.end() + HINT_CONTEXT_CHARS)
+            snippet = " ".join(source_text[start:end].split())   # 줄바꿈·연속 공백 정리
+            found.append((m.start(), f"…{snippet}…"))
+    found.sort()                    # 원문 순서대로
+    return [snippet for _, snippet in found[:max_hints]]
+
+
 # ===== 4. 종합 판정 =====
 def _result(status, errors, warnings, **values):
     base = {
@@ -221,6 +263,7 @@ def _result(status, errors, warnings, **values):
         "notice_deadline": None,
         "errors": errors,
         "warnings": warnings,
+        "renewal_hints": [],      # v4: AI가 '자동갱신 아님'인데 원문에서 찾은 자동갱신 표현
     }
     base.update(values)
     return base
@@ -258,6 +301,13 @@ def validate_renewal(extraction, source_text, today=None,
 
     # (1-b) 자동갱신 조항이 없으면 통지 업무 자체가 필요 없다
     if auto_renewal is False:
+        # (1-c) 단, 원문에 자동갱신 표현이 보이면 AI의 '아님'을 믿지 않고 사람에게 보낸다.
+        #       NOT_APPLICABLE 은 아무도 다시 보지 않으므로, 여기서 놓치면 업무 누락이 된다.
+        hints = find_renewal_hints(source_text)
+        if hints:
+            return _result("BLOCKED", [
+                f"AI는 자동갱신 조항이 없다고 판단했지만, 원문에서 자동갱신을 암시하는 표현 {len(hints)}곳을 찾았습니다. "
+                "아래 문맥을 보고 실제 자동갱신 조항인지 확인하세요."], [], renewal_hints=hints)
         return _result("NOT_APPLICABLE", [], [
             "자동갱신 조항이 확인되지 않아 통지 업무를 만들지 않습니다. "
             "조항 누락이 아닌지 원문 확인을 권장합니다."])

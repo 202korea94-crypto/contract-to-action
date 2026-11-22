@@ -20,6 +20,7 @@ SCENARIO = {
     "bad": "② 예외 — AI가 통지일수를 잘못 추출",
     "term": "③ 기간형 — 기산일 입력이 필요한 계약",
     "amended": "④ 조건 변경 — ①의 개정 계약서",
+    "missed": "⑤ 누락 방지 — AI가 자동갱신을 놓친 경우",
 }
 
 
@@ -86,6 +87,15 @@ def test_blocked_scenario_cannot_be_approved_but_can_be_rejected(app):
     assert "반려" in texts(app.info)
     opened, _ = open_tasks(app)
     assert opened == []
+
+
+def test_missed_renewal_is_surfaced_not_skipped(app):
+    # AI는 '자동갱신 아님'이지만 원문에 자동갱신 표현 → NOT_APPLICABLE 이 아니라 BLOCKED 로 사람에게
+    load(app, "missed")
+    assert "BLOCKED" in texts(app.error)
+    assert "원문에서 찾은 자동갱신 표현" in texts(app.markdown)
+    assert app.button(key="approve").disabled is True
+    assert app.button(key="reject").disabled is False
 
 
 def test_term_scenario_needs_start_date_then_ready(app):

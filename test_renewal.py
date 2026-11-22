@@ -69,10 +69,63 @@ def test_evidence_spanning_line_breaks_still_verified():
     assert validate_renewal(ok_extraction(), SOURCE, today=TODAY)["status"] == "READY"
 
 
+# 자동갱신 조항이 정말 없는 계약서 (기간 만료로 끝남)
+SOURCE_NO_RENEWAL = (
+    "2. Term\n"
+    "This Agreement shall commence on January 1, 2027 and expire on December 31, 2028. "
+    "Any extension of this Agreement requires a written amendment signed by both parties."
+)
+
+
 def test_no_auto_renewal_is_not_applicable():
-    result = validate_renewal(ok_extraction(auto_renewal=False), SOURCE, today=TODAY)
+    result = validate_renewal(ok_extraction(auto_renewal=False), SOURCE_NO_RENEWAL, today=TODAY)
     assert result["status"] == "NOT_APPLICABLE"
     assert result["notice_deadline"] is None
+    assert result["renewal_hints"] == []
+
+
+# ----- 업무 누락 방지 (규칙 v4) -----
+def test_ai_says_no_renewal_but_text_has_it_is_blocked():
+    # AI가 '자동갱신 아님'이라고 해도 원문에 "automatically renew"가 있으면 사람에게 올린다
+    result = validate_renewal(ok_extraction(auto_renewal=False), SOURCE, today=TODAY)
+    assert result["status"] == "BLOCKED"
+    assert result["renewal_hints"]
+    assert any("automatically renew" in h for h in result["renewal_hints"])
+
+
+@pytest.mark.parametrize("sentence", [
+    "This Agreement shall automatically renew for successive one-year terms.",
+    "The term is two years with automatic annual renewals thereafter.",
+    "The license renews automatically each year.",
+    "Thereafter this Agreement shall continue from year to year.",
+    "The term shall be extended for additional one (1) year periods unless either party "
+    "gives written notice of termination ninety days before expiry.",
+    "Either party may give notice of its intention not to renew at least 60 days prior.",
+    "unless notice of non- renewal is sent one year before the natural expiry date",
+])
+def test_renewal_hint_patterns_detect(sentence):
+    from renewal_rules import find_renewal_hints
+    assert find_renewal_hints(sentence)
+
+
+@pytest.mark.parametrize("sentence", [
+    "Any additional terms in a purchase order shall be void.",                 # 'additional terms' 만으로는 아님
+    "The insurer shall notify the University prior to cancellation or non-renewal of coverage.",
+    "The Parties may negotiate an extension six months before expiration.",  # 선택적 연장
+    "Payments are processed through the Evergreen Gateway.",
+])
+def test_renewal_hint_patterns_ignore_unrelated(sentence):
+    from renewal_rules import find_renewal_hints
+    assert find_renewal_hints(sentence) == []
+
+
+def test_renewal_hints_are_limited_and_in_text_order():
+    from renewal_rules import find_renewal_hints, MAX_HINTS
+    text = " filler " * 50 + (" This Agreement shall automatically renew. " + " filler " * 50) * 5
+    hints = find_renewal_hints(text)
+    assert 1 <= len(hints) <= MAX_HINTS
+    assert all("automatically renew" in h for h in hints)
+    assert find_renewal_hints("") == [] and find_renewal_hints(None) == []
 
 
 @pytest.mark.parametrize("unclear", [None, "true", "yes", 1])

@@ -61,6 +61,9 @@ def show_review(extraction, result):
         print(f"  ✗ {e}")
     for w in result["warnings"]:
         print(f"  ! {w}")
+    # v4 업무 누락 방지: AI가 '자동갱신 아님'이라 했지만 원문에서 찾은 표현
+    for i, hint in enumerate(result.get("renewal_hints") or [], 1):
+        print(f"  [원문 자동갱신 표현 {i}] {hint}")
 
 
 def ask_decision(status):
