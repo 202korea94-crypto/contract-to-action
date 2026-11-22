@@ -133,7 +133,7 @@ def main():
         except Exception as e:
             # 추출에 실패하면 검토 건을 만들지 않고 끝낸다 (불완전한 결과로 승인 단계에 가지 않게)
             print(f"\n[중단] AI 추출 실패: {type(e).__name__}: {e}")
-            print("API 키 문제라면 python API_connet_test.py 로 먼저 확인하세요.")
+            print("API 키 문제라면 python api_connection_test.py 로 먼저 확인하세요.")
             return
         saved = save_extraction(extraction, pdf_path.name, sha)
         print(f"추출 결과 저장: {saved}")

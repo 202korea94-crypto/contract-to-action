@@ -167,7 +167,7 @@ def main():
             except AuthenticationError:
                 # API 키 문제는 다시 시도해도 계속 실패하므로 즉시 중단한다.
                 print("\n[중단] API 키 인증 실패 (401)."
-                      "\n.env 의 OPENAI_API_KEY 를 확인하고 API_connet_test.py 로 먼저 점검하세요.")
+                      "\n.env 의 OPENAI_API_KEY 를 확인하고 api_connection_test.py 로 먼저 점검하세요.")
                 return
             except Exception as e:
                 failed += 1

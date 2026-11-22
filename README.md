@@ -120,7 +120,7 @@ CUAD 정답은 이 시스템과 개념이 정확히 같지 않고(예: "연장 �
 
 `streamlit run review_app.py`
 
-<!-- 스크린샷을 docs/images/ 에 저장한 뒤 아래 줄의 주석 표시(<!-- -->)를 지우세요.
+<!-- 스크린샷을 docs/images/ 에 저장한 뒤, 이 줄과 맨 아래 닫는 줄을 지우면 이미지가 표시됩니다.
 ![READY: 근거 확인 후 승인](docs/images/01_ready.png)
 ![NEEDS_INPUT: 기산일 입력](docs/images/02_needs_input.png)
 ![조건 변경 감지](docs/images/03_condition_change.png)
@@ -175,7 +175,7 @@ python renewal_evaluate.py --set dev --prompt r2 --revalidate   # 규칙만 바�
 | | `batch_evaluate.py`, `prompt_experiment.py`, `error_analysis.py`, `rescore_results.py` | 만료 조항 추출 실험 |
 | **이전 단계** | `app.py`, `multi_clause.py`, `report_generator.py` | 7개 핵심 조항 요약 앱 (초기 버전) |
 | | `retrieval_experiment.py`, `extraction_experiment.py`, `sample_check.py` | 검색·추출 방식 실험 |
-| **준비** | `prepare_cuad.py`, `API_connet_test.py` | 데이터 다운로드, API 연결 확인 |
+| **준비** | `prepare_cuad.py`, `api_connection_test.py` | 데이터 다운로드, API 연결 확인 |
 | **시연 자료** | `sample.pdf`, `sample_term.pdf`, `sample_amended.pdf`, `fixtures/` | 가상 계약서와 시나리오별 추출 결과 |
 | **문서** | `docs/EXPERIMENT_LOG.md` | 실험 기록 (데이터 분리, 결과, 오류 검토) |
 | | `docs/PROJECT_STRUCTURE.txt` | 파일별 상세 구조도 |

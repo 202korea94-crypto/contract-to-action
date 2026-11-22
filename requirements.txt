@@ -1,6 +1,8 @@
-openai
-python-dotenv
-pymupdf
-streamlit
-rank_bm25
-pytest
+# 이 프로젝트에서 검증한 버전으로 고정한다 (다른 PC에서도 같은 동작을 보장하기 위함)
+# 설치: python -m pip install -r requirements.txt
+openai==3.52.0
+python-dotenv==1.2.4
+pymupdf==2.1
+streamlit==1.67.0
+rank_bm25==0.2.2
+pytest==9.2.0

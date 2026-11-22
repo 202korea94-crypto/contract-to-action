@@ -261,7 +261,7 @@ def main():
         try:
             extraction = extract_renewal(sample["context"], args.prompt)
         except AuthenticationError:
-            print("\n[중단] API 키 인증 실패. python API_connet_test.py 로 먼저 확인하세요.")
+            print("\n[중단] API 키 인증 실패. python api_connection_test.py 로 먼저 확인하세요.")
             return
         except Exception as e:
             print("  오류:", type(e).__name__, e, "→ 다음 실행 때 재시도")
