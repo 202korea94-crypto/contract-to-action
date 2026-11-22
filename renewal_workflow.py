@@ -17,6 +17,8 @@ renewal_workflow.py — 자동갱신 통지 업무 생성 흐름
   python renewal_workflow.py --extraction fixtures/sample_renewal_ok.json --decision approve --reviewer 홍길동
   python renewal_workflow.py --extraction fixtures/sample_renewal_term.json --start-date 2027-01-01
   python renewal_workflow.py ... --convention B        ← 기간 계산 기준 B(응당일)로 계산
+  python renewal_workflow.py --pdf sample_amended.pdf --extraction fixtures/sample_renewal_amended.json --contract-id sample
+                                                        ← 조건 변경: 개정 계약서를 기존 계약(sample)에 연결
 """
 
 from datetime import date
@@ -79,9 +81,26 @@ def ask_decision(status):
 
 def show_tasks(conn, label):
     tasks = task_store.list_tasks(conn)
-    print(f"\n[{label}] 업무 {len(tasks)}건")
+    open_count = sum(t["status"] == "OPEN" for t in tasks)
+    print(f"\n[{label}] 업무 {len(tasks)}건 (진행 중 {open_count}건)")
     for t in tasks:
-        print(f"  #{t['id']} 기한 {t['due_date']} [{t['status']}] {t['title']}")
+        link = f" → #{t['superseded_by']}로 대체" if t["superseded_by"] else ""
+        print(f"  #{t['id']} 기한 {t['due_date']} [{t['status']}{link}] {t['title']}")
+
+
+def show_condition_change(conn, contract_id, result):
+    """진행 중인 업무와 새 검토 결과를 비교해 담당자에게 보여준다."""
+    change = task_store.compare_with_open_task(conn, contract_id, result)
+    if change is None:
+        return
+    if change["changed"]:
+        print("\n⚠ 조건 변경 감지")
+        print(f"  진행 중 업무 #{change['task_id']}: 기한 {change['old_due']}")
+        print(f"  이번 검토 결과      : 기한 {change['new_due']}")
+        print("  → 승인하면 기존 업무는 '대체됨(SUPERSEDED)'으로 바뀌고 새 업무가 생성됩니다.")
+        print("  → 반려하면 기존 업무가 그대로 유지됩니다.")
+    else:
+        print(f"\n참고: 같은 기한의 업무 #{change['task_id']}가 이미 진행 중입니다 (승인해도 새로 만들지 않음).")
 
 
 def main():
@@ -98,6 +117,7 @@ def main():
     parser.add_argument("--start-date", help="기산일 YYYY-MM-DD (계약서에 날짜가 없을 때 담당자 입력)")
     parser.add_argument("--convention", choices=CONVENTIONS, default=DEFAULT_CONVENTION,
                         help="기간 계산 기준: A=응당일 전날(기본), B=응당일")
+    parser.add_argument("--contract-id", help="계약 ID (개정 계약서를 기존 계약에 연결할 때). 기본: 파일 이름")
     args = parser.parse_args()
 
     pdf_path = Path(args.pdf)
@@ -147,10 +167,19 @@ def main():
                         "convention": args.convention,
                         "entered_by": reviewer}
 
-    conn = task_store.connect(args.db)
-    show_tasks(conn, "결정 전")
+    contract_id = args.contract_id or task_store.default_contract_id(pdf_path.name)
+    print(f"\n계약 ID: {contract_id}")
 
-    review_id = task_store.create_review(conn, pdf_path.name, sha, extraction, result, human_inputs)
+    try:
+        conn = task_store.connect(args.db)
+    except RuntimeError as e:
+        print(f"\n[중단] {e}")
+        return
+    show_tasks(conn, "결정 전")
+    show_condition_change(conn, contract_id, result)
+
+    review_id = task_store.create_review(conn, pdf_path.name, sha, extraction, result,
+                                         human_inputs, contract_id=contract_id)
     print(f"\n검토 건 #{review_id} 등록")
 
     if result["status"] == "NOT_APPLICABLE":
@@ -179,7 +208,10 @@ def main():
         print(f"\n[차단] {e}")
     else:
         if outcome["decision"] == "REJECTED":
-            print("\n반려 처리되었습니다. 업무는 생성되지 않습니다.")
+            print("\n반려 처리되었습니다. 업무는 생성되지 않으며, 진행 중인 업무가 있다면 그대로 유지됩니다.")
+        elif outcome.get("superseded_task_id"):
+            print(f"\n승인 완료 → 기존 업무 #{outcome['superseded_task_id']}를 대체하고 "
+                  f"새 업무 #{outcome['task_id']} 생성")
         elif outcome["task_created"]:
             print(f"\n승인 완료 → 업무 #{outcome['task_id']} 생성")
         else:

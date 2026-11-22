@@ -215,13 +215,13 @@ def test_db_blocks_task_without_approval(conn):
             "VALUES (?, 'sha-sample', 'RENEWAL_NOTICE', '우회', '2028-11-01', '2026-11-20')", (rid,))
 
 
-def test_db_blocks_duplicate_task(conn):
+def test_db_blocks_second_open_task_for_same_contract(conn):
     rid = new_review(conn)
-    task_store.decide(conn, rid, "APPROVED", "홍길동")          # 업무 1건 생성됨
+    task_store.decide(conn, rid, "APPROVED", "홍길동")          # 계약 sample 에 OPEN 업무 1건
     with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
         conn.execute(
-            "INSERT INTO tasks (review_id, document_sha256, task_type, title, due_date, created_at) "
-            "VALUES (?, 'sha-sample', 'RENEWAL_NOTICE', '중복', '2028-11-01', '2026-11-20')", (rid,))
+            "INSERT INTO tasks (review_id, contract_id, document_sha256, task_type, title, due_date, created_at) "
+            "VALUES (?, 'sample', 'sha-other', 'RENEWAL_NOTICE', '우회', '2030-01-01', '2026-11-20')", (rid,))
 
 
 # ===== 4. AI 추출 (renewal_extract) — 가짜 AI로 API 비용 없이 확인 =====
@@ -529,3 +529,93 @@ def test_atmos_like_case_goes_to_needs_input_not_ready():
     result = validate_renewal(ext, src, today=TODAY)
     assert result["status"] == "NEEDS_INPUT"           # v2에서는 READY 였음 (잘못된 기산일 사용)
     assert any("기산 기준" in w for w in result["warnings"])
+
+
+
+# ===== 8. 조건 변경 시나리오 (계약 ID, 기존 업무 대체) =====
+SOURCE_AMENDED = SOURCE.replace("December 31, 2028", "June 30, 2029")
+EXP_EV_AMENDED = EXP_EV.replace("December 31, 2028", "June 30, 2029")
+
+
+def approved_review(conn, extraction, source, document, sha, contract_id=None):
+    result = validate_renewal(extraction, source, today=TODAY)
+    rid = task_store.create_review(conn, document, sha, extraction, result, contract_id=contract_id)
+    return rid, task_store.decide(conn, rid, "APPROVED", "홍길동")
+
+
+def amended_extraction():
+    return ok_extraction(expiration_date="2029-06-30", expiration_evidence=EXP_EV_AMENDED)
+
+
+def test_amendment_supersedes_open_task_after_approval(conn):
+    _, first = approved_review(conn, ok_extraction(), SOURCE, "sample.pdf", "sha-v1")
+    rid2, second = approved_review(conn, amended_extraction(), SOURCE_AMENDED,
+                                   "sample_amended.pdf", "sha-v2", contract_id="sample")
+
+    tasks = {t["id"]: t for t in task_store.list_tasks(conn)}
+    assert second["superseded_task_id"] == first["task_id"]
+    assert tasks[first["task_id"]]["status"] == "SUPERSEDED"
+    assert tasks[first["task_id"]]["superseded_by"] == second["task_id"]     # 대체 관계 기록
+    assert tasks[second["task_id"]]["status"] == "OPEN"
+    assert tasks[second["task_id"]]["due_date"] == "2029-05-01"              # 2029-06-30 − 60일
+    assert len(task_store.list_tasks(conn, include_closed=False)) == 1       # 진행 중은 1건만
+    actions = [e["action"] for e in task_store.list_events(conn, rid2)]
+    assert "CONDITION_CHANGE_DETECTED" in actions and "TASK_SUPERSEDED" in actions
+
+
+def test_rejecting_amendment_keeps_existing_task(conn):
+    # 시스템이 혼자 기존 의무를 없애지 않는다: 반려하면 기존 업무 유지
+    _, first = approved_review(conn, ok_extraction(), SOURCE, "sample.pdf", "sha-v1")
+    result = validate_renewal(amended_extraction(), SOURCE_AMENDED, today=TODAY)
+    rid2 = task_store.create_review(conn, "sample_amended.pdf", "sha-v2", amended_extraction(),
+                                    result, contract_id="sample")
+    task_store.decide(conn, rid2, "REJECTED", "홍길동", "개정 계약 미체결")
+
+    open_tasks = task_store.list_tasks(conn, include_closed=False)
+    assert [t["id"] for t in open_tasks] == [first["task_id"]]
+    assert open_tasks[0]["status"] == "OPEN"
+
+
+def test_change_detected_before_decision(conn):
+    approved_review(conn, ok_extraction(), SOURCE, "sample.pdf", "sha-v1")
+    result = validate_renewal(amended_extraction(), SOURCE_AMENDED, today=TODAY)
+    rid2 = task_store.create_review(conn, "sample_amended.pdf", "sha-v2", amended_extraction(),
+                                    result, contract_id="sample")
+    saved = json.loads(task_store.get_review(conn, rid2)["validation_json"])
+    assert saved["condition_change"]["changed"] is True
+    assert saved["condition_change"]["old_due"] == "2028-11-01"
+    assert saved["condition_change"]["new_due"] == "2029-05-01"
+
+
+def test_different_contracts_do_not_interfere(conn):
+    approved_review(conn, ok_extraction(), SOURCE, "sample.pdf", "sha-v1")
+    _, other = approved_review(conn, amended_extraction(), SOURCE_AMENDED, "other.pdf", "sha-x")
+    assert other["superseded_task_id"] is None                # 계약 ID가 다르면 대체하지 않음
+    assert len(task_store.list_tasks(conn, include_closed=False)) == 2
+
+
+def test_convention_change_replaces_instead_of_duplicating(conn):
+    # 지난 한계: A로 승인 후 B로 다시 승인하면 업무가 2개 생겼음 → 이제 대체
+    ext = term_extraction()
+    for conv in ("A", "B"):
+        result = validate_renewal(ext, SOURCE_TERM, today=TODAY, start_date_input=date(2027, 1, 1), convention=conv)
+        rid = task_store.create_review(conn, "term.pdf", "sha-term", ext, result)
+        task_store.decide(conn, rid, "APPROVED", "홍길동")
+    open_tasks = task_store.list_tasks(conn, include_closed=False)
+    assert len(open_tasks) == 1 and open_tasks[0]["due_date"] == "2029-10-03"   # B 기준
+
+
+def test_db_blocks_reopening_superseded_task(conn):
+    _, first = approved_review(conn, ok_extraction(), SOURCE, "sample.pdf", "sha-v1")
+    approved_review(conn, amended_extraction(), SOURCE_AMENDED, "sample_amended.pdf", "sha-v2", contract_id="sample")
+    with pytest.raises(sqlite3.IntegrityError, match="SUPERSEDED"):
+        conn.execute("UPDATE tasks SET status = 'OPEN' WHERE id = ?", (first["task_id"],))
+
+
+def test_old_schema_db_is_refused(tmp_path):
+    old = tmp_path / "old.db"
+    c = sqlite3.connect(old)
+    c.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY)")      # 예전 구조, user_version 0
+    c.commit(); c.close()
+    with pytest.raises(RuntimeError, match="DB 구조가 바뀌었습니다"):
+        task_store.connect(old)

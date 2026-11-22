@@ -1,0 +1,8 @@
+{
+  "_note": "조건 변경 시나리오: sample_amended.pdf(가상 개정 계약서). 만료일이 2028-12-31 → 2029-06-30으로 연장됨. --contract-id sample 로 기존 계약에 연결",
+  "auto_renewal": true,
+  "expiration_date": "2029-06-30",
+  "notice_days": 60,
+  "expiration_evidence": "The initial term of this Agreement shall commence on January 1, 2027 and continue until June 30, 2029, unless terminated earlier in accordance with Section 4. The initial expiration date is June 30, 2029.",
+  "renewal_evidence": "Upon expiration of the initial term, this Agreement shall automatically renew for successive one-year periods unless either party gives written notice of non-renewal at least sixty (60) days before the end of the then-current term."
+}

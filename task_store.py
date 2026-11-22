@@ -9,18 +9,26 @@ task_store.py — 검토·승인·업무 상태를 저장하는 SQLite 저장소
 테이블 4개
   reviews   : AI 추출 + Python 검증 결과 1건 (검토 대상)
   decisions : 담당자의 승인/반려 기록 (review 1건당 최대 1번)
-  tasks     : 승인 후 생성된 후속 업무
+  tasks     : 승인 후 생성된 후속 업무 (OPEN → SUPERSEDED / DONE)
   events    : 모든 상태 변화의 이력 (감사 추적, audit trail)
 
-통제 규칙 (코드와 DB가 이중으로 강제)
-                                                          코드(decide)   DB
-  1. 검증 통과(READY)한 검토만 승인할 수 있다              if 검사        트리거 only_ready_can_be_approved
-  2. 한 검토에 결정은 한 번만 할 수 있다                    if 검사        UNIQUE(review_id)
-  3. 승인된 경우에만 업무가 생성된다                        if 분기        트리거 task_requires_approval
-  4. 같은 문서·업무 종류·기한의 업무는 한 번만 생성된다     INSERT OR IGNORE  UNIQUE(문서 지문, 업무 종류, 기한)
+계약 ID (contract_id)
+  같은 계약의 개정본은 파일이 달라도 같은 계약으로 봐야 한다.
+  그래서 파일 지문(SHA-256)과 별도로 계약 ID로 묶는다. 기본값은 파일 이름(확장자 제외).
 
-  코드 검사는 사람이 읽을 수 있는 안내 메시지와 이력(events)을 남기기 위한 것이고,
-  DB 규칙은 코드에 실수가 있거나 누군가 DB에 직접 쓰더라도 규칙이 깨지지 않게 하는 마지막 방어선이다.
+통제 규칙 (코드와 DB가 이중으로 강제)
+                                                          코드(decide)        DB
+  1. 검증 통과(READY)한 검토만 승인할 수 있다              if 검사             트리거 only_ready_can_be_approved
+  2. 한 검토에 결정은 한 번만 할 수 있다                    if 검사             UNIQUE(review_id)
+  3. 승인된 경우에만 업무가 생성된다                        if 분기             트리거 task_requires_approval
+  4. 한 계약에 진행 중(OPEN)인 통지 업무는 1건만            기존 업무 확인      부분 UNIQUE 인덱스 one_open_task_per_contract
+  5. 대체(SUPERSEDED)된 업무는 다시 열 수 없다              —                   트리거 superseded_is_final
+
+조건 변경 처리 (Fail-Safe)
+  - 새 검토의 기한이 진행 중 업무와 다르면 "조건 변경"으로 표시해 담당자에게 보여준다.
+  - 담당자가 승인한 경우에만 기존 업무를 SUPERSEDED 로 바꾸고 새 업무를 만든다.
+  - 반려하면 기존 업무는 그대로 유지된다. 시스템이 혼자 기존 의무를 없애지 않는다.
+  - 대체된 업무는 지우지 않고 superseded_by 로 어떤 업무로 대체됐는지 남긴다.
 """
 
 from datetime import datetime
@@ -29,14 +37,16 @@ import json
 import sqlite3
 
 DEFAULT_DB = Path(__file__).parent / "contract_tasks.db"
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS reviews (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    contract_id      TEXT NOT NULL,      -- 같은 계약의 개정본을 묶는 ID
     document         TEXT NOT NULL,
     document_sha256  TEXT NOT NULL,
     extraction_json  TEXT NOT NULL,      -- AI가 추출한 원본 값 (수정 없이 보관)
-    validation_json  TEXT NOT NULL,      -- Python 검증 결과 (담당자 입력값 포함)
+    validation_json  TEXT NOT NULL,      -- Python 검증 결과 (담당자 입력값·조건 변경 정보 포함)
     status           TEXT NOT NULL,      -- READY / NEEDS_INPUT / BLOCKED / NOT_APPLICABLE / APPROVED / REJECTED
     created_at       TEXT NOT NULL
 );
@@ -53,16 +63,22 @@ CREATE TABLE IF NOT EXISTS decisions (
 CREATE TABLE IF NOT EXISTS tasks (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     review_id        INTEGER NOT NULL REFERENCES reviews(id),
+    contract_id      TEXT NOT NULL,
     document_sha256  TEXT NOT NULL,
     task_type        TEXT NOT NULL,
     title            TEXT NOT NULL,
     due_date         TEXT NOT NULL,
-    status           TEXT NOT NULL DEFAULT 'OPEN',
+    status           TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'SUPERSEDED', 'DONE')),
+    superseded_by    INTEGER REFERENCES tasks(id),     -- 대체한 새 업무 번호
     created_at       TEXT NOT NULL,
-    UNIQUE (document_sha256, task_type, due_date)    -- 같은 업무 중복 생성 금지
+    closed_at        TEXT
 );
 
--- 트리거(trigger): 특정 INSERT가 일어나기 직전에 DB가 스스로 실행하는 검사.
+-- 통제 규칙 4: 한 계약·업무 종류에 OPEN 업무는 1건만 (부분 인덱스: status='OPEN' 인 행에만 적용)
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_per_contract
+ON tasks (contract_id, task_type) WHERE status = 'OPEN';
+
+-- 트리거(trigger): 특정 INSERT/UPDATE가 일어나기 직전에 DB가 스스로 실행하는 검사.
 -- decide() 함수를 거치지 않고 DB에 직접 쓰는 코드가 생겨도 통제 규칙이 지켜지게 하는 마지막 방어선.
 
 -- 통제 규칙 1: 검증 통과(READY)한 검토만 승인 기록을 남길 수 있다
@@ -80,6 +96,14 @@ BEFORE INSERT ON tasks
 WHEN (SELECT status FROM reviews WHERE id = NEW.review_id) IS NOT 'APPROVED'
 BEGIN
     SELECT RAISE(ABORT, 'DB 규칙: 승인된 검토에만 업무를 만들 수 있습니다');
+END;
+
+-- 통제 규칙 5: 대체된 업무는 다시 열거나 바꿀 수 없다 (이력 보존)
+CREATE TRIGGER IF NOT EXISTS superseded_is_final
+BEFORE UPDATE OF status ON tasks
+WHEN OLD.status = 'SUPERSEDED'
+BEGIN
+    SELECT RAISE(ABORT, 'DB 규칙: 대체(SUPERSEDED)된 업무는 다시 열 수 없습니다');
 END;
 
 CREATE TABLE IF NOT EXISTS events (
@@ -102,12 +126,33 @@ def _now():
     return datetime.now().isoformat(timespec="seconds")
 
 
+def default_contract_id(document):
+    """계약 ID 기본값: 파일 이름에서 확장자를 뺀 것 (예: sample.pdf → sample)."""
+    return Path(document).stem
+
+
 def connect(db_path=DEFAULT_DB):
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row          # 결과를 이름으로 꺼낼 수 있게 (row["status"])
     conn.execute("PRAGMA foreign_keys = ON")
+    _check_schema(conn)
     conn.executescript(SCHEMA)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     return conn
+
+
+def _check_schema(conn):
+    """예전 구조의 DB를 열면 조용히 섞어 쓰지 않고 멈춘다.
+    (시연 데이터이므로 자동 변환 대신 새로 만들도록 안내 — 구조가 섞이면 통제 규칙을 보장할 수 없음)"""
+    has_tables = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if has_tables and version != SCHEMA_VERSION:
+        conn.close()
+        raise RuntimeError(
+            f"DB 구조가 바뀌었습니다 (현재 {version} → 필요 {SCHEMA_VERSION}). "
+            "contract_tasks.db 를 지우거나 이름을 바꾼 뒤 다시 실행하세요 (시연 기록만 들어 있는 파일)."
+        )
 
 
 def _log(conn, review_id, action, detail=""):
@@ -117,19 +162,52 @@ def _log(conn, review_id, action, detail=""):
     )
 
 
-# ===== 1. 검토 건 등록 =====
-def create_review(conn, document, document_sha256, extraction, validation, human_inputs=None):
+# ===== 1. 진행 중 업무 조회와 조건 변경 비교 =====
+def current_open_task(conn, contract_id, task_type=TASK_RENEWAL_NOTICE):
+    return conn.execute(
+        "SELECT * FROM tasks WHERE contract_id = ? AND task_type = ? AND status = 'OPEN'",
+        (contract_id, task_type),
+    ).fetchone()
+
+
+def compare_with_open_task(conn, contract_id, validation):
+    """새 검증 결과를 진행 중인 업무와 비교한다.
+    반환: None (진행 중 업무 없음) 또는
+          {"task_id", "old_due", "new_due", "old_title", "changed": bool}"""
+    task = current_open_task(conn, contract_id)
+    if task is None:
+        return None
+    new_due = validation.get("notice_deadline")
+    return {
+        "task_id": task["id"],
+        "old_due": task["due_date"],
+        "new_due": new_due,
+        "old_title": task["title"],
+        "changed": new_due is not None and new_due != task["due_date"],
+    }
+
+
+# ===== 2. 검토 건 등록 =====
+def create_review(conn, document, document_sha256, extraction, validation,
+                  human_inputs=None, contract_id=None):
     """human_inputs: 담당자가 보완 입력한 값 (예: {"term_start_date": "2027-01-01", "entered_by": "홍길동"}).
-    AI 추출값(extraction)은 수정하지 않고, 사람이 넣은 값은 따로 기록해 출처를 구분한다."""
+    AI 추출값(extraction)은 수정하지 않고, 사람이 넣은 값은 따로 기록해 출처를 구분한다.
+    contract_id: 같은 계약의 개정본을 묶는 ID. 없으면 파일 이름."""
+    contract_id = contract_id or default_contract_id(document)
+    change = compare_with_open_task(conn, contract_id, validation)
+
+    validation = dict(validation)
     if human_inputs:
-        validation = {**validation, "human_inputs": human_inputs}
+        validation["human_inputs"] = human_inputs
+    if change:
+        validation["condition_change"] = change
 
     with conn:   # with 블록 안의 작업은 모두 성공하거나 모두 취소된다 (트랜잭션)
         cur = conn.execute(
             """INSERT INTO reviews
-               (document, document_sha256, extraction_json, validation_json, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (document, document_sha256,
+               (contract_id, document, document_sha256, extraction_json, validation_json, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (contract_id, document, document_sha256,
              json.dumps(extraction, ensure_ascii=False),
              json.dumps(validation, ensure_ascii=False),
              validation["status"], _now()),
@@ -137,7 +215,10 @@ def create_review(conn, document, document_sha256, extraction, validation, human
         review_id = cur.lastrowid
         if human_inputs:
             _log(conn, review_id, "HUMAN_INPUT", json.dumps(human_inputs, ensure_ascii=False))
-        _log(conn, review_id, "REVIEW_CREATED", f"검증 결과 {validation['status']}")
+        _log(conn, review_id, "REVIEW_CREATED", f"계약 {contract_id}, 검증 결과 {validation['status']}")
+        if change and change["changed"]:
+            _log(conn, review_id, "CONDITION_CHANGE_DETECTED",
+                 f"진행 중 업무 #{change['task_id']} 기한 {change['old_due']} → 새 검토 기한 {change['new_due']}")
     return review_id
 
 
@@ -148,10 +229,10 @@ def get_review(conn, review_id):
     return row
 
 
-# ===== 2. 승인 / 반려 =====
+# ===== 3. 승인 / 반려 =====
 def decide(conn, review_id, decision, reviewer, comment=""):
-    """담당자 결정을 기록한다. 승인이면 후속 업무를 생성한다.
-    반환: {"decision": ..., "task_created": bool, "task_id": int | None}"""
+    """담당자 결정을 기록한다. 승인이면 후속 업무를 생성하고, 조건이 바뀌었으면 기존 업무를 대체한다.
+    반환: {"decision", "task_created": bool, "task_id": int | None, "superseded_task_id": int | None}"""
     if decision not in ("APPROVED", "REJECTED"):
         raise ApprovalError("결정은 APPROVED 또는 REJECTED 만 가능합니다.")
     if not reviewer.strip():
@@ -171,7 +252,7 @@ def decide(conn, review_id, decision, reviewer, comment=""):
             f"검증 상태가 {review['status']}인 건은 승인할 수 없습니다. 원문 확인 후 반려하세요."
         )
 
-    task_id, task_created = None, False
+    outcome = {"decision": decision, "task_created": False, "task_id": None, "superseded_task_id": None}
 
     with conn:
         conn.execute(
@@ -182,43 +263,59 @@ def decide(conn, review_id, decision, reviewer, comment=""):
         conn.execute("UPDATE reviews SET status = ? WHERE id = ?", (decision, review_id))
         _log(conn, review_id, decision, f"{reviewer}: {comment}")
 
-        # 통제 규칙 3: 승인된 경우에만 업무 생성
+        # 통제 규칙 3: 승인된 경우에만 업무 생성 (반려하면 기존 업무는 그대로)
         if decision == "APPROVED":
             validation = json.loads(review["validation_json"])
-            task_id, task_created = _create_renewal_task(conn, review, validation)
+            outcome.update(_create_or_replace_task(conn, review, validation))
 
-    return {"decision": decision, "task_created": task_created, "task_id": task_id}
+    return outcome
 
 
-def _create_renewal_task(conn, review, validation):
+def _create_or_replace_task(conn, review, validation):
     due = validation["notice_deadline"]
     basis = f", 기간 계산 기준 {validation['term_convention']}" if validation.get("term_convention") else ""
-    title = (f"[{review['document']}] 자동갱신 거절 통지 여부 결정 및 통지 "
-             f"(만료일 {validation['expiration_date']}, 통지 {validation['notice_days']}일 전{basis})")
+    title = (f"[{review['contract_id']}] 자동갱신 거절 통지 여부 결정 및 통지 "
+             f"(만료일 {validation['expiration_date']}, 통지 {validation['notice_days']}일 전{basis}, "
+             f"근거 문서 {review['document']})")
 
-    # 통제 규칙 4: INSERT OR IGNORE + UNIQUE 제약 → 같은 업무가 이미 있으면 새로 만들지 않음
+    existing = current_open_task(conn, review["contract_id"])
+
+    # 같은 계약에 같은 기한의 업무가 이미 진행 중 → 새로 만들지 않음 (중복 실행 방지)
+    if existing is not None and existing["due_date"] == due:
+        _log(conn, review["id"], "TASK_DUPLICATE_SKIPPED", f"기존 업무 #{existing['id']} 유지 (기한 동일)")
+        return {"task_created": False, "task_id": existing["id"]}
+
+    # 조건 변경 → 기존 업무를 먼저 대체 처리 (계약당 OPEN 1건 규칙 때문에 순서가 중요)
+    if existing is not None:
+        conn.execute(
+            "UPDATE tasks SET status = 'SUPERSEDED', closed_at = ? WHERE id = ?",
+            (_now(), existing["id"]),
+        )
+
     cur = conn.execute(
-        """INSERT OR IGNORE INTO tasks
-           (review_id, document_sha256, task_type, title, due_date, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (review["id"], review["document_sha256"], TASK_RENEWAL_NOTICE, title, due, _now()),
+        """INSERT INTO tasks
+           (review_id, contract_id, document_sha256, task_type, title, due_date, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (review["id"], review["contract_id"], review["document_sha256"],
+         TASK_RENEWAL_NOTICE, title, due, _now()),
     )
+    new_id = cur.lastrowid
+    _log(conn, review["id"], "TASK_CREATED", f"업무 #{new_id}, 기한 {due}")
 
-    if cur.rowcount == 1:
-        _log(conn, review["id"], "TASK_CREATED", f"기한 {due}")
-        return cur.lastrowid, True
+    if existing is not None:
+        conn.execute("UPDATE tasks SET superseded_by = ? WHERE id = ?", (new_id, existing["id"]))
+        _log(conn, review["id"], "TASK_SUPERSEDED",
+             f"기존 업무 #{existing['id']} (기한 {existing['due_date']}) → 새 업무 #{new_id} (기한 {due})")
+        return {"task_created": True, "task_id": new_id, "superseded_task_id": existing["id"]}
 
-    existing = conn.execute(
-        "SELECT id FROM tasks WHERE document_sha256 = ? AND task_type = ? AND due_date = ?",
-        (review["document_sha256"], TASK_RENEWAL_NOTICE, due),
-    ).fetchone()
-    _log(conn, review["id"], "TASK_DUPLICATE_SKIPPED", f"기존 업무 #{existing['id']} 유지")
-    return existing["id"], False
+    return {"task_created": True, "task_id": new_id}
 
 
-# ===== 3. 조회 =====
-def list_tasks(conn):
-    return conn.execute("SELECT * FROM tasks ORDER BY due_date").fetchall()
+# ===== 4. 조회 =====
+def list_tasks(conn, include_closed=True):
+    if include_closed:
+        return conn.execute("SELECT * FROM tasks ORDER BY contract_id, id").fetchall()
+    return conn.execute("SELECT * FROM tasks WHERE status = 'OPEN' ORDER BY due_date").fetchall()
 
 
 def list_events(conn, review_id=None):
